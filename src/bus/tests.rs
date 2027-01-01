@@ -91,7 +91,11 @@ impl Manager {
     }
     fn get_unit_file_state(&self, name: &str) -> &str {
         assert_eq!(name, DEMO);
-        "enabled-runtime"
+        match self.reloads {
+            0 => "enabled-runtime",
+            2 => "disabled",
+            _ => "enabled",
+        }
     }
     fn start_unit(&self, name: &str, mode: &str, #[zbus(header)] h: Header<'_>) -> OwnedObjectPath {
         assert!(interactive(h));
@@ -204,6 +208,9 @@ fn private_manager() -> Result<()> {
         err.to_string()
             .contains("unit file request accepted but manager reload failed")
     );
+    // A successful D-Bus reply alone does not prove the unit was disabled.
+    let err = submit(scope, DEMO, UnitAction::Disable).unwrap_err();
+    assert!(err.to_string().contains("unit file state 'enabled'"));
     server.release_name(NAME)?;
     assert!(
         rx.recv_timeout(Duration::from_secs(3)).unwrap_err()

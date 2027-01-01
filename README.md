@@ -34,7 +34,8 @@ SSH, in tmux or screen, and on text consoles, `lsu` uses `pkttyagent` for termin
 prompts. Without it, only noninteractive authorization is requested in those
 sessions. Direct graphical terminals prefer the desktop agent. The footer
 reports the job result. Enabling or disabling a service also reloads the
-manager. If the reload fails, the unit file changes may already be in effect on disk.
+manager and checks the resulting unit file state. If the reload fails, the unit
+file changes may already be in effect on disk.
 
 Log previews follow the local journal through
 `libsystemd`. Refreshing the service list keeps cached previews. Opening a service

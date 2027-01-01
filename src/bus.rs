@@ -192,6 +192,20 @@ fn execute(
     let _: Option<()> = manager
         .call_with_flags("Reload", flags, &())
         .context("unit file request accepted but manager reload failed")?;
+    let state: String = manager
+        .call("GetUnitFileState", &(unit,))
+        .context("could not verify unit file state after reload")?;
+    let verified = if action == UnitAction::Enable {
+        state == "enabled"
+    } else {
+        matches!(
+            state.as_str(),
+            "disabled" | "static" | "indirect" | "masked" | "masked-runtime"
+        )
+    };
+    if !verified {
+        bail!("systemd reports unit file state '{state}' after reload")
+    }
     Ok(None)
 }
 
