@@ -40,10 +40,9 @@ fn tui_process_can_start_and_quit_immediately_with_pty() {
 }
 
 /// Exercise all three action-confirmation paths (ChooseRestart, ChooseStop, Confirm) so that
-/// `run_confirmed_action`, `suspend_terminal`, and `resume_terminal` are covered by the binary
-/// execution.  The sequence:
+/// the debug action handler is exercised without invoking polkit.
 ///   1. 's' → RequestStartStop → RestartOrStop prompt
-///   2. 'r' → ChooseRestart → run_confirmed_action(Restart)  [systemctl may fail — that's OK]
+///   2. 'r' → ChooseRestart → run_confirmed_action(Restart)
 ///   3. 's' → RequestStartStop → RestartOrStop prompt again
 ///   4. 's' → ChooseStop → run_confirmed_action(Stop)
 ///   5. 'e' → RequestEnableDisable → ConfirmAction prompt

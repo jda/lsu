@@ -9,6 +9,7 @@ pkgbase = lsu-git
 	makedepends = git
 	makedepends = pkgconf
 	depends = systemd
+	optdepends = polkit: terminal authentication for system actions
 	options = !debug
 	source = git+https://github.com/l5yth/lsu.git
 	sha256sums = SKIP

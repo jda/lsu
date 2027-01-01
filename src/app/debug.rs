@@ -311,7 +311,7 @@ fn debug_enable_disable_action(template: DebugUnitTemplate) -> anyhow::Result<Un
     action_for_unit_file_state(template.unit_file_state)
 }
 
-/// Execute a unit action instantly without calling systemctl.
+/// Execute a unit action instantly without contacting systemd.
 ///
 /// Used in `--debug-tui` mode so the debug TUI is fully self-contained and does not require a
 /// live systemd socket or polkit authentication agent.

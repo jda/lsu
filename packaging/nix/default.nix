@@ -4,7 +4,7 @@
 # Standalone derivation for lsu.
 # Can be called directly from a flake or from nixpkgs:
 #   pkgs.callPackage ./packaging/nix/default.nix { }
-{ lib, rustPlatform, pkg-config, systemd }:
+{ lib, rustPlatform, pkg-config, systemd, polkit }:
 
 rustPlatform.buildRustPackage {
   pname = "lsu";
@@ -15,6 +15,7 @@ rustPlatform.buildRustPackage {
   cargoLock.lockFile = ../../Cargo.lock;
   nativeBuildInputs = [ pkg-config ];
   buildInputs = [ systemd ];
+  LSU_PKTTYAGENT = "${lib.getBin polkit}/bin/pkttyagent";
 
   meta = {
     description = "Terminal UI for systemd services and their journal";

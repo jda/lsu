@@ -21,13 +21,18 @@
 
 - any GNU/Linux system with `systemd` obviously
 - D-Bus and `libsystemd` at runtime
-- `systemctl` for service actions
+- A polkit agent for system actions that require authentication. Install `pkttyagent` for in-terminal prompts.
 - `pkg-config` and the libsystemd development files for source builds (e.g. `libsystemd-dev` on Debian)
 - Some current Rust stable toolchain (Rust 2024 edition, Cargo)
 
 Run `lsu` as your normal user. It watches the system manager over D-Bus by default.
 Use `lsu --user` for the user manager on the session bus. The list refreshes on
 service changes. Press `r` to retry if the live connection drops.
+
+After you confirm a system action, systemd checks your permissions. Your desktop
+agent or the temporary `pkttyagent` fallback handles any password prompt. The footer
+reports the job result. Enabling or disabling a service also reloads the
+manager. If the reload fails, the unit file changes may already be in effect on disk.
 
 Log previews follow the local journal through
 `libsystemd`. Refreshing the service list keeps cached previews. Opening a service

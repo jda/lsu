@@ -17,10 +17,10 @@
 //! Library entry point for the `lsu` crate.
 #![deny(missing_docs)]
 
+mod agent;
 pub mod app;
 mod bus;
 pub mod cli;
-pub mod command;
 pub mod journal;
 pub mod rows;
 /// Service operations backed by the systemd manager.

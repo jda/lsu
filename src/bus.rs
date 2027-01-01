@@ -17,6 +17,7 @@
 //! Native systemd manager calls and state notifications.
 
 use crate::{
+    agent::Agent,
     systemd::{action_for_start_stop_states, action_for_unit_file_state},
     types::{Scope, SystemctlUnit, UnitAction, UnitFileEntry},
 };
@@ -26,6 +27,7 @@ use zbus::{
     MatchRule, Message,
     blocking::{MessageIterator, Proxy, connection::Builder, fdo::DBusProxy},
     message::Type,
+    proxy::MethodFlags,
     zvariant::{OwnedObjectPath, OwnedValue},
 };
 
@@ -48,6 +50,8 @@ type UnitInfo = (
     String,
     OwnedObjectPath,
 );
+type FileChanges = Vec<(String, String, String)>;
+
 const DEFAULT_CMD_TIMEOUT_SECS: u64 = 5;
 fn read_timeout() -> Duration {
     let secs = std::env::var("LSU_CMD_TIMEOUT_SECS")
@@ -129,6 +133,50 @@ pub fn select_start_stop_action(scope: Scope, unit: &str) -> Result<UnitAction> 
 pub fn select_enable_disable_action(scope: Scope, unit: &str) -> Result<UnitAction> {
     let state: String = manager(scope, read_timeout())?.call("GetUnitFileState", &(unit,))?;
     action_for_unit_file_state(&state)
+}
+
+/// Submit a confirmed service action.
+pub fn run_unit_action(scope: Scope, unit: &str, action: UnitAction) -> Result<()> {
+    submit(scope, unit, action).map(drop)
+}
+
+pub(crate) fn submit(scope: Scope, unit: &str, action: UnitAction) -> Result<Option<String>> {
+    let manager = manager(scope, Duration::from_secs(120))?;
+    let _agent = Agent::start(scope)?;
+    execute(&manager, unit, action)
+}
+
+fn execute(manager: &Proxy<'_>, unit: &str, action: UnitAction) -> Result<Option<String>> {
+    let flags = MethodFlags::AllowInteractiveAuth.into();
+    let files = &[unit][..];
+    match action {
+        UnitAction::Enable => {
+            let _: Option<(bool, FileChanges)> =
+                manager.call_with_flags("EnableUnitFiles", flags, &(files, false, false))?;
+        }
+        UnitAction::Disable | UnitAction::DisableRuntime => {
+            let _: Option<FileChanges> = manager.call_with_flags(
+                "DisableUnitFiles",
+                flags,
+                &(files, action.uses_runtime_flag()),
+            )?;
+        }
+        UnitAction::Start | UnitAction::Stop | UnitAction::Restart => {
+            let method = match action {
+                UnitAction::Start => "StartUnit",
+                UnitAction::Stop => "StopUnit",
+                _ => "RestartUnit",
+            };
+            let job: OwnedObjectPath = manager
+                .call_with_flags(method, flags, &(unit, "replace"))?
+                .context("missing job path")?;
+            return Ok(Some(job.to_string()));
+        }
+    }
+    let _: Option<()> = manager
+        .call_with_flags("Reload", flags, &())
+        .context("unit file request accepted but manager reload failed")?;
+    Ok(None)
 }
 
 #[derive(Debug, PartialEq)]

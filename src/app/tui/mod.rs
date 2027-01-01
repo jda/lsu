@@ -30,13 +30,19 @@ use anyhow::Context;
 use anyhow::Result;
 #[cfg(not(test))]
 use crossterm::{
+    cursor::MoveTo,
     event::{self, Event, KeyEventKind},
     execute,
-    terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
+    style::Print,
+    terminal::{
+        Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode,
+        enable_raw_mode,
+    },
 };
 #[cfg(not(test))]
 use ratatui::{prelude::*, widgets::TableState};
-use std::time::{Duration, Instant};
+#[cfg(not(test))]
+use std::time::Duration;
 #[cfg(not(test))]
 use std::{
     collections::HashMap,
@@ -52,7 +58,7 @@ use crate::{
     },
     cli::{parse_args, usage, version_text},
     rows::{preserve_selection, seed_logs_from_previous},
-    services::{Change, run_unit_action},
+    services::{Change, submit},
     types::{
         ActionResolutionRequest, ConfirmationState, DetailState, LoadPhase, UnitAction, UnitRow,
         ViewMode, WorkerMsg,
@@ -64,8 +70,8 @@ use self::{
     input::{UiCommand, map_confirmation_key, map_key},
     render::draw_frame,
     state::{
-        MODE_LABEL, action_authenticating_status_text, action_resolution_status_text,
-        list_status_text, loading_units_status_text, stale_status_text,
+        MODE_LABEL, action_resolution_status_text, list_status_text, loading_units_status_text,
+        stale_status_text,
     },
 };
 
@@ -86,119 +92,85 @@ fn restore_terminal(mut terminal: Terminal<CrosstermBackend<io::Stdout>>) -> Res
     Ok(())
 }
 
-/// Suspend the TUI so external processes (e.g. polkit auth agents) can use the terminal.
+/// Leave space for polkit on the current screen without exposing the shell.
 #[cfg(not(test))]
 fn suspend_terminal(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> Result<()> {
+    let row = terminal.size()?.height.saturating_sub(10) / 2;
     disable_raw_mode().context("disable_raw_mode failed")?;
-    execute!(terminal.backend_mut(), LeaveAlternateScreen)
-        .context("LeaveAlternateScreen failed")?;
-    terminal.show_cursor().context("show_cursor failed")?;
+    execute!(
+        terminal.backend_mut(),
+        MoveTo(0, row),
+        Clear(ClearType::FromCursorDown),
+        Print("Waiting for systemd. Only enter a password at a polkit prompt.\r\n")
+    )?;
+    terminal.show_cursor()?;
     Ok(())
 }
 
-/// Resume the TUI after a suspension, clearing any output left by external processes.
-#[cfg(not(test))]
-fn resume_terminal(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> Result<()> {
-    execute!(terminal.backend_mut(), EnterAlternateScreen)
-        .context("EnterAlternateScreen failed")?;
-    enable_raw_mode().context("enable_raw_mode failed")?;
-    terminal.clear().context("terminal clear failed")?;
-    Ok(())
+#[derive(Default)]
+struct Actions {
+    jobs: std::collections::HashMap<String, (String, crate::types::UnitAction)>,
+    notice: Option<String>,
 }
 
-/// Apply the result of a completed unit action: update the status line and schedule a refresh.
-///
-/// This is the pure-logic counterpart to `run_confirmed_action`; it can be unit-tested
-/// independently of the terminal I/O.
-#[allow(clippy::too_many_arguments)]
-fn apply_confirmed_action_result(
-    result: anyhow::Result<()>,
-    unit: &str,
-    action: crate::types::UnitAction,
-    rows_len: usize,
-    status_line: &mut String,
-    status_line_overrides_stale: &mut bool,
-    refresh_requested: &mut bool,
-    queued_action_refresh_deadline: &mut Option<Instant>,
-) {
-    let refresh_was_requested = *refresh_requested;
-    match result {
-        Ok(()) => {
-            *refresh_requested = true;
-            set_status_line(
-                status_line,
-                status_line_overrides_stale,
-                self::state::action_queued_status_text(rows_len, action, unit),
-                true,
-            );
-        }
-        Err(e) => {
-            set_status_line(
-                status_line,
-                status_line_overrides_stale,
-                self::state::action_error_status_text(rows_len, action, unit, &e.to_string()),
-                true,
-            );
+impl Actions {
+    fn submitted(
+        &mut self,
+        result: Result<Option<String>>,
+        unit: &str,
+        action: crate::types::UnitAction,
+        rows: usize,
+    ) {
+        self.notice = Some(match result {
+            Ok(Some(path)) => {
+                self.jobs.insert(path, (unit.to_owned(), action));
+                state::action_queued_status_text(rows, action, unit)
+            }
+            Ok(None) => format!("{} {unit} completed", action.as_systemctl_arg()),
+            Err(e) => state::action_error_status_text(rows, action, unit, &format!("{e:#}")),
+        });
+    }
+
+    fn finished(&mut self, path: &str, result: &str, rows: usize) {
+        if let Some((unit, action)) = self.jobs.remove(path) {
+            self.notice = Some(if result == "done" {
+                format!("{} {unit} completed", action.as_systemctl_arg())
+            } else {
+                state::action_error_status_text(rows, action, &unit, result)
+            });
         }
     }
-    defer_queued_action_refresh(
-        refresh_requested,
-        queued_action_refresh_deadline,
-        refresh_was_requested,
-        Instant::now(),
-    );
 }
 
-/// Suspend the terminal, run a unit action with authentication support, resume, and update status.
-///
-/// Returns `Err` only if terminal suspension or resumption fails; action errors are reported
-/// via `status_line` rather than propagated.
-///
-/// When `debug_tui` is `true` (i.e. the `--debug-tui` flag was passed), action execution uses a
-/// self-contained stub so that no real systemd socket or polkit agent is required.
 #[cfg(not(test))]
-#[allow(clippy::too_many_arguments)]
 fn run_confirmed_action(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
-    scope: crate::types::Scope,
+    config: &crate::cli::Config,
     unit: &str,
     action: UnitAction,
-    debug_tui: bool,
-    rows_len: usize,
-    status_line: &mut String,
-    status_line_overrides_stale: &mut bool,
-    refresh_requested: &mut bool,
-    queued_action_refresh_deadline: &mut Option<Instant>,
+    rows: usize,
+    actions: &mut Actions,
 ) -> Result<()> {
-    set_status_line(
-        status_line,
-        status_line_overrides_stale,
-        action_authenticating_status_text(rows_len, action, unit),
-        true,
-    );
-    suspend_terminal(terminal)?;
     #[cfg(feature = "debug_tui")]
-    let result = if debug_tui {
-        super::debug::run_debug_unit_action(unit, action)
-    } else {
-        run_unit_action(scope, unit, action)
-    };
-    #[cfg(not(feature = "debug_tui"))]
-    let result = {
-        let _ = debug_tui; // parameter unused without debug_tui feature
-        run_unit_action(scope, unit, action)
-    };
-    resume_terminal(terminal)?;
-    apply_confirmed_action_result(
-        result,
-        unit,
-        action,
-        rows_len,
-        status_line,
-        status_line_overrides_stale,
-        refresh_requested,
-        queued_action_refresh_deadline,
-    );
+    if config.debug_tui {
+        actions.submitted(
+            super::debug::run_debug_unit_action(unit, action).map(|_| None),
+            unit,
+            action,
+            rows,
+        );
+        return Ok(());
+    }
+    let system = matches!(config.scope, crate::types::Scope::System);
+    if system {
+        suspend_terminal(terminal)?;
+    }
+    let result = submit(config.scope, unit, action);
+    if system {
+        enable_raw_mode().context("enable_raw_mode failed")?;
+        terminal.clear()?;
+    }
+    actions.submitted(result, unit, action, rows);
     Ok(())
 }
 
@@ -327,33 +299,6 @@ fn apply_action_resolution_msg(
     }
 }
 
-const UNIT_ACTION_REFRESH_DELAY: Duration = Duration::from_millis(500);
-
-fn defer_queued_action_refresh(
-    refresh_requested: &mut bool,
-    queued_action_refresh_deadline: &mut Option<Instant>,
-    refresh_was_requested: bool,
-    now: Instant,
-) {
-    if !refresh_was_requested && *refresh_requested {
-        *refresh_requested = false;
-        *queued_action_refresh_deadline = Some(now + UNIT_ACTION_REFRESH_DELAY);
-    }
-}
-
-fn activate_queued_action_refresh(
-    refresh_requested: &mut bool,
-    queued_action_refresh_deadline: &mut Option<Instant>,
-    now: Instant,
-) {
-    if let Some(deadline) = queued_action_refresh_deadline
-        && *deadline <= now
-    {
-        *refresh_requested = true;
-        *queued_action_refresh_deadline = None;
-    }
-}
-
 /// Run the interactive terminal UI.
 #[cfg(not(test))]
 pub fn run() -> Result<()> {
@@ -372,14 +317,14 @@ pub fn run() -> Result<()> {
     let mut refresh_requested = config.debug_tui;
     let mut events_rx = (!config.debug_tui).then(|| spawn_monitor(config.scope));
     let mut monitor_error = None;
-
+    let mut actions = Actions::default();
     let mut phase = LoadPhase::Idle;
     let mut worker_rx: Option<Receiver<WorkerMsg>> = None;
     let mut previews: Option<Previews> = None;
     let mut offset = 0;
     let mut detail_worker_rx: Option<Receiver<WorkerMsg>> = None;
     let mut action_resolution_worker_rx: Option<Receiver<WorkerMsg>> = None;
-    let mut queued_action_refresh_deadline: Option<Instant> = None;
+
     let mut loaded_once = false;
     let mut last_load_error = false;
     let mut last_load_error_message: Option<String> = None;
@@ -403,23 +348,20 @@ pub fn run() -> Result<()> {
                     refresh_requested = true;
                     match event {
                         Ok(Change::Refresh) => {}
-                        Ok(Change::Job { .. }) => {}
+                        Ok(Change::Job { path, result }) => {
+                            actions.finished(&path, &result, rows.len())
+                        }
                         Err(error) => {
                             monitor_error = Some(format!(
                                 "Live updates unavailable: {error}. Press r to retry."
                             ));
+                            actions.jobs.clear();
                             events_rx = None;
                             break;
                         }
                     }
                 }
             }
-            activate_queued_action_refresh(
-                &mut refresh_requested,
-                &mut queued_action_refresh_deadline,
-                Instant::now(),
-            );
-
             if refresh_requested && matches!(phase, LoadPhase::Idle) && worker_rx.is_none() {
                 phase = LoadPhase::FetchingUnits;
                 set_list_status_line(
@@ -430,7 +372,6 @@ pub fn run() -> Result<()> {
                     loading_units_status_text(),
                     false,
                 );
-                queued_action_refresh_deadline = None;
                 refresh_requested = false;
                 worker_rx = Some(spawn_refresh_worker(config.clone()));
             }
@@ -651,8 +592,12 @@ pub fn run() -> Result<()> {
                     last_load_error,
                     last_load_error_message.as_deref(),
                     refresh_requested,
-                    monitor_error.as_deref().unwrap_or(&status_line),
-                    status_line_overrides_stale,
+                    actions
+                        .notice
+                        .as_deref()
+                        .or(monitor_error.as_deref())
+                        .unwrap_or(&status_line),
+                    status_line_overrides_stale || actions.notice.is_some(),
                     confirmation.as_ref(),
                     &config,
                 );
@@ -662,59 +607,30 @@ pub fn run() -> Result<()> {
                 && let Event::Key(k) = event::read()?
                 && k.kind == KeyEventKind::Press
             {
+                actions.notice = None;
                 if let Some(cmd) = confirmation
                     .as_ref()
                     .and_then(|pending| map_confirmation_key(pending.kind, k.code))
                 {
                     match cmd {
-                        UiCommand::Confirm => {
-                            if let Some(pending) = confirmation.take()
-                                && let Some(action) = pending.confirmed_action()
-                            {
-                                run_confirmed_action(
-                                    &mut terminal,
-                                    config.scope,
-                                    &pending.unit,
-                                    action,
-                                    config.debug_tui,
-                                    rows.len(),
-                                    &mut status_line,
-                                    &mut status_line_overrides_stale,
-                                    &mut refresh_requested,
-                                    &mut queued_action_refresh_deadline,
-                                )?;
-                            }
-                        }
-                        UiCommand::ChooseRestart => {
+                        UiCommand::Confirm | UiCommand::ChooseRestart | UiCommand::ChooseStop => {
                             if let Some(pending) = confirmation.take() {
-                                run_confirmed_action(
-                                    &mut terminal,
-                                    config.scope,
-                                    &pending.unit,
-                                    UnitAction::Restart,
-                                    config.debug_tui,
-                                    rows.len(),
-                                    &mut status_line,
-                                    &mut status_line_overrides_stale,
-                                    &mut refresh_requested,
-                                    &mut queued_action_refresh_deadline,
-                                )?;
-                            }
-                        }
-                        UiCommand::ChooseStop => {
-                            if let Some(pending) = confirmation.take() {
-                                run_confirmed_action(
-                                    &mut terminal,
-                                    config.scope,
-                                    &pending.unit,
-                                    UnitAction::Stop,
-                                    config.debug_tui,
-                                    rows.len(),
-                                    &mut status_line,
-                                    &mut status_line_overrides_stale,
-                                    &mut refresh_requested,
-                                    &mut queued_action_refresh_deadline,
-                                )?;
+                                let action = match cmd {
+                                    UiCommand::ChooseRestart => Some(UnitAction::Restart),
+                                    UiCommand::ChooseStop => Some(UnitAction::Stop),
+                                    _ => pending.confirmed_action(),
+                                };
+                                if let Some(action) = action {
+                                    run_confirmed_action(
+                                        &mut terminal,
+                                        &config,
+                                        &pending.unit,
+                                        action,
+                                        rows.len(),
+                                        &mut actions,
+                                    )?;
+                                    refresh_requested = true;
+                                }
                             }
                         }
                         UiCommand::Cancel => {
@@ -745,7 +661,6 @@ pub fn run() -> Result<()> {
                                 monitor_error = None;
                                 events_rx = Some(spawn_monitor(config.scope));
                             }
-                            queued_action_refresh_deadline = None;
                             refresh_requested = true;
                             if matches!(view_mode, ViewMode::Detail)
                                 && detail_worker_rx.is_none()
@@ -893,10 +808,9 @@ mod tests {
     use super::input::UiCommand;
     use super::state::{list_status_text, stale_status_text};
     use super::{
-        ActionResolutionUiState, UNIT_ACTION_REFRESH_DELAY, activate_queued_action_refresh,
-        apply_action_resolution_msg, apply_confirmed_action_result,
-        cancel_pending_action_resolution, defer_queued_action_refresh, restore_list_status_line,
-        set_list_status_line, set_status_line,
+        ActionResolutionUiState, Actions, apply_action_resolution_msg,
+        cancel_pending_action_resolution, restore_list_status_line, set_list_status_line,
+        set_status_line,
     };
     use crate::rows::preserve_selection;
     use crate::types::{
@@ -904,7 +818,6 @@ mod tests {
     };
     use ratatui::prelude::Style;
     use std::collections::HashMap;
-    use std::time::{Duration, Instant};
 
     struct TestUiState {
         view_mode: ViewMode,
@@ -1474,97 +1387,48 @@ mod tests {
     }
 
     #[test]
-    fn apply_confirmed_action_result_ok_sets_queued_status_and_schedules_refresh() {
-        let mut status_line = String::new();
-        let mut override_stale = false;
-        let mut refresh = false;
-        let mut deadline = None;
-
-        apply_confirmed_action_result(
-            Ok(()),
+    fn job_status_tracks_only_the_submitted_path() {
+        let mut actions = Actions::default();
+        actions.submitted(
+            Ok(Some("/job/1".into())),
             "demo.service",
             UnitAction::Restart,
             3,
-            &mut status_line,
-            &mut override_stale,
-            &mut refresh,
-            &mut deadline,
         );
-
-        assert!(status_line.contains("queued restart for demo.service"));
-        assert!(override_stale);
-        // refresh set to true, then deferred: deadline scheduled and refresh reset to false
-        assert!(!refresh);
-        assert!(deadline.is_some());
+        actions.finished("/job/2", "done", 3);
+        assert!(
+            actions
+                .notice
+                .as_deref()
+                .unwrap()
+                .contains("queued restart")
+        );
+        actions.finished("/job/1", "failed", 3);
+        assert!(
+            actions
+                .notice
+                .as_deref()
+                .unwrap()
+                .contains("failed to restart demo.service: failed")
+        );
+        assert!(actions.jobs.is_empty());
     }
 
     #[test]
-    fn apply_confirmed_action_result_err_sets_error_status_without_refresh() {
-        let mut status_line = String::new();
-        let mut override_stale = false;
-        let mut refresh = false;
-        let mut deadline = None;
-
-        apply_confirmed_action_result(
+    fn action_denial_does_not_queue_a_job() {
+        let mut actions = Actions::default();
+        actions.submitted(
             Err(anyhow::anyhow!("polkit denied")),
             "demo.service",
             UnitAction::Stop,
             3,
-            &mut status_line,
-            &mut override_stale,
-            &mut refresh,
-            &mut deadline,
         );
-
-        assert!(status_line.contains("failed to stop demo.service: polkit denied"));
-        assert!(override_stale);
-        assert!(!refresh);
-        assert!(deadline.is_none());
-    }
-
-    #[test]
-    fn defer_queued_action_refresh_schedules_delayed_list_reload() {
-        let mut refresh_requested = true;
-        let mut queued_deadline = None;
-        let now = Instant::now();
-
-        defer_queued_action_refresh(&mut refresh_requested, &mut queued_deadline, false, now);
-
-        assert!(!refresh_requested);
-        assert_eq!(
-            queued_deadline.expect("deadline").duration_since(now),
-            UNIT_ACTION_REFRESH_DELAY
+        assert!(
+            actions
+                .notice
+                .unwrap()
+                .contains("failed to stop demo.service: polkit denied")
         );
-    }
-
-    #[test]
-    fn defer_queued_action_refresh_preserves_existing_refresh_request() {
-        let mut refresh_requested = true;
-        let mut queued_deadline = None;
-
-        defer_queued_action_refresh(
-            &mut refresh_requested,
-            &mut queued_deadline,
-            true,
-            Instant::now(),
-        );
-
-        assert!(refresh_requested);
-        assert!(queued_deadline.is_none());
-    }
-
-    #[test]
-    fn activate_queued_action_refresh_promotes_elapsed_deadline() {
-        let mut refresh_requested = false;
-        let mut queued_deadline = Some(Instant::now() - Duration::from_millis(1));
-
-        activate_queued_action_refresh(
-            &mut refresh_requested,
-            &mut queued_deadline,
-            Instant::now(),
-        );
-
-        assert!(refresh_requested);
-        assert!(queued_deadline.is_none());
+        assert!(actions.jobs.is_empty());
     }
 }

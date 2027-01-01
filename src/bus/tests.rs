@@ -17,6 +17,7 @@
 use super::*;
 use std::{sync::mpsc, thread};
 use zbus::{
+    fdo,
     message::{Flags, Header},
     zvariant::{ObjectPath, Value},
 };
@@ -39,7 +40,9 @@ impl Unit {
     }
 }
 
-struct Manager;
+struct Manager {
+    reloads: usize,
+}
 
 fn interactive(h: Header<'_>) -> bool {
     h.primary().flags().contains(Flags::AllowInteractiveAuth)
@@ -90,6 +93,54 @@ impl Manager {
         assert_eq!(name, DEMO);
         "enabled-runtime"
     }
+    fn start_unit(&self, name: &str, mode: &str, #[zbus(header)] h: Header<'_>) -> OwnedObjectPath {
+        assert!(interactive(h));
+        assert_eq!((name, mode), (DEMO, "replace"));
+        JOB.try_into().unwrap()
+    }
+    fn stop_unit(&self, name: &str, mode: &str, #[zbus(header)] h: Header<'_>) -> OwnedObjectPath {
+        self.start_unit(name, mode, h)
+    }
+    fn restart_unit(
+        &self,
+        _name: &str,
+        _mode: &str,
+        #[zbus(header)] h: Header<'_>,
+    ) -> fdo::Result<OwnedObjectPath> {
+        assert!(interactive(h));
+        Err(fdo::Error::AccessDenied("test denial".into()))
+    }
+    fn enable_unit_files(
+        &self,
+        names: Vec<String>,
+        runtime: bool,
+        force: bool,
+        #[zbus(header)] h: Header<'_>,
+    ) -> (bool, FileChanges) {
+        assert!(interactive(h));
+        assert_eq!(names, [DEMO]);
+        assert!(!runtime && !force);
+        (true, vec![])
+    }
+    fn disable_unit_files(
+        &self,
+        names: Vec<String>,
+        runtime: bool,
+        #[zbus(header)] h: Header<'_>,
+    ) -> FileChanges {
+        assert!(interactive(h));
+        assert_eq!(names, [DEMO]);
+        assert_eq!(runtime, self.reloads == 1);
+        vec![]
+    }
+    fn reload(&mut self, #[zbus(header)] h: Header<'_>) -> fdo::Result<()> {
+        assert!(interactive(h));
+        self.reloads += 1;
+        if self.reloads == 3 {
+            return Err(fdo::Error::AccessDenied("test reload denial".into()));
+        }
+        Ok(())
+    }
 }
 
 #[test]
@@ -97,7 +148,7 @@ impl Manager {
 fn private_manager() -> Result<()> {
     // Test builds address a dedicated name even on a bus with a running manager.
     let server = Builder::session()?
-        .serve_at(ROOT, Manager)?
+        .serve_at(ROOT, Manager { reloads: 0 })?
         .serve_at(PATH, Unit)?
         .name(NAME)?
         .build()?;
@@ -123,7 +174,7 @@ fn private_manager() -> Result<()> {
         &(UNIT, changes, invalidated),
     )?;
     assert_eq!(receive(), Change::Refresh);
-    let path = JOB.to_string();
+    let path = submit(scope, DEMO, UnitAction::Start)?.unwrap();
     server.emit_signal(
         None::<&str>,
         ROOT,
@@ -139,6 +190,20 @@ fn private_manager() -> Result<()> {
         }
     );
 
+    run_unit_action(scope, DEMO, UnitAction::Stop)?;
+    assert!(
+        submit(scope, DEMO, UnitAction::Restart)
+            .unwrap_err()
+            .to_string()
+            .contains("test denial")
+    );
+    assert!(submit(scope, DEMO, UnitAction::Enable)?.is_none());
+    assert!(submit(scope, DEMO, UnitAction::DisableRuntime)?.is_none());
+    let err = submit(scope, DEMO, UnitAction::Disable).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("unit file request accepted but manager reload failed")
+    );
     server.release_name(NAME)?;
     assert!(
         rx.recv_timeout(Duration::from_secs(3)).unwrap_err()

@@ -18,50 +18,18 @@
 
 #[cfg(not(test))]
 pub use crate::bus::{
-    fetch_services, fetch_unit_files, select_enable_disable_action, select_start_stop_action,
+    fetch_services, fetch_unit_files, run_unit_action, select_enable_disable_action,
+    select_start_stop_action,
 };
-#[cfg(not(test))]
-use crate::command::{cmd_wait, resolve_trusted_binary};
-#[cfg(not(test))]
-use anyhow::Context;
 use anyhow::{Result, anyhow};
 use std::collections::HashSet;
-#[cfg(not(test))]
-use std::process::{Command, Stdio};
 
 #[cfg(test)]
-use crate::types::SortMode;
+use crate::types::{Scope, SortMode};
 use crate::{
     cli::Config,
-    types::{Scope, SystemctlUnit, UnitAction, UnitFileEntry},
+    types::{SystemctlUnit, UnitAction, UnitFileEntry},
 };
-
-fn unit_action_args(scope: Scope, unit: &str, action: UnitAction) -> Vec<String> {
-    let mut args = vec![action.as_systemctl_arg().to_string()];
-    if action.uses_runtime_flag() {
-        args.push("--runtime".to_string());
-    }
-    args.extend([
-        "--no-block".to_string(),
-        scope.as_systemd_arg().to_string(),
-        unit.to_string(),
-    ]);
-    args
-}
-
-/// Queue one non-blocking start/stop/enable/disable action for a unit.
-#[cfg(not(test))]
-pub fn run_unit_action(scope: Scope, unit: &str, action: UnitAction) -> Result<()> {
-    let systemctl = resolve_trusted_binary("systemctl")?;
-    let mut cmd = Command::new(systemctl);
-    for arg in unit_action_args(scope, unit, action) {
-        cmd.arg(arg);
-    }
-    cmd.stdin(Stdio::inherit());
-    cmd_wait(&mut cmd)
-        .with_context(|| format!("systemctl {} failed", action.as_systemctl_arg()))?;
-    Ok(())
-}
 
 /// Match one state value against a filter value (`all` means wildcard).
 pub fn filter_matches(value: &str, wanted: &str) -> bool {
@@ -370,35 +338,6 @@ mod tests {
                 "unit file state '{state}' does not support enable/disable"
             )));
         }
-    }
-
-    #[test]
-    fn unit_action_args_use_non_blocking_flag() {
-        let args = unit_action_args(Scope::System, "demo.service", UnitAction::Restart);
-        assert_eq!(
-            args,
-            vec![
-                "restart".to_string(),
-                "--no-block".to_string(),
-                "--system".to_string(),
-                "demo.service".to_string(),
-            ]
-        );
-    }
-
-    #[test]
-    fn unit_action_args_add_runtime_flag_for_runtime_disable() {
-        let args = unit_action_args(Scope::User, "demo.service", UnitAction::DisableRuntime);
-        assert_eq!(
-            args,
-            vec![
-                "disable".to_string(),
-                "--runtime".to_string(),
-                "--no-block".to_string(),
-                "--user".to_string(),
-                "demo.service".to_string(),
-            ]
-        );
     }
 
     #[test]
