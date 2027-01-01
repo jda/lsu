@@ -25,7 +25,9 @@
 - `pkg-config` and the libsystemd development files for source builds (e.g. `libsystemd-dev` on Debian)
 - Some current Rust stable toolchain (Rust 2024 edition, Cargo)
 
-Service discovery and state queries use D-Bus.
+Run `lsu` as your normal user. It watches the system manager over D-Bus by default.
+Use `lsu --user` for the user manager on the session bus. The list refreshes on
+service changes. Press `r` to retry if the live connection drops.
 
 Log previews follow the local journal through
 `libsystemd`. Refreshing the service list keeps cached previews. Opening a service

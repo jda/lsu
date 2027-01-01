@@ -14,6 +14,8 @@
    limitations under the License.
 */
 
+#[cfg(not(test))]
+pub(crate) use crate::bus::{Change, monitor};
 use crate::{cli::Config, systemd, types::SystemctlUnit};
 #[cfg(feature = "debug_tui")]
 pub(crate) use systemd::{action_for_start_stop_states, action_for_unit_file_state};

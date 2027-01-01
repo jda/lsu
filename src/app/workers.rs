@@ -39,6 +39,25 @@ use crate::{
     },
 };
 
+#[cfg(not(test))]
+pub(super) fn spawn_monitor(scope: Scope) -> Receiver<anyhow::Result<crate::services::Change>> {
+    use crate::services::{Change, monitor};
+    let (tx, rx) = mpsc::sync_channel(32);
+    thread::spawn(move || {
+        let result = monitor(scope, |event| match event {
+            Change::Refresh => !matches!(
+                tx.try_send(Ok(event)),
+                Err(mpsc::TrySendError::Disconnected(_))
+            ),
+            Change::Job { .. } => tx.send(Ok(event)).is_ok(),
+        });
+        if let Err(e) = result {
+            let _ = tx.send(Err(e));
+        }
+    });
+    rx
+}
+
 /// Spawn a background worker that fetches units independently of journal access.
 pub fn spawn_refresh_worker(config: Config) -> Receiver<WorkerMsg> {
     #[cfg(feature = "debug_tui")]

@@ -47,11 +47,12 @@ use std::{
 #[cfg(not(test))]
 use crate::{
     app::workers::{
-        Previews, spawn_action_resolution_worker, spawn_detail_worker, spawn_refresh_worker,
+        Previews, spawn_action_resolution_worker, spawn_detail_worker, spawn_monitor,
+        spawn_refresh_worker,
     },
     cli::{parse_args, usage, version_text},
     rows::{preserve_selection, seed_logs_from_previous},
-    services::run_unit_action,
+    services::{Change, run_unit_action},
     types::{
         ActionResolutionRequest, ConfirmationState, DetailState, LoadPhase, UnitAction, UnitRow,
         ViewMode, WorkerMsg,
@@ -368,7 +369,10 @@ pub fn run() -> Result<()> {
 
     let mut terminal = setup_terminal()?;
 
-    let mut refresh_requested = true;
+    let mut refresh_requested = config.debug_tui;
+    let mut events_rx = (!config.debug_tui).then(|| spawn_monitor(config.scope));
+    let mut monitor_error = None;
+
     let mut phase = LoadPhase::Idle;
     let mut worker_rx: Option<Receiver<WorkerMsg>> = None;
     let mut previews: Option<Previews> = None;
@@ -394,6 +398,22 @@ pub fn run() -> Result<()> {
 
     let res = (|| -> Result<()> {
         loop {
+            if let Some(events) = &events_rx {
+                for event in events.try_iter().take(128) {
+                    refresh_requested = true;
+                    match event {
+                        Ok(Change::Refresh) => {}
+                        Ok(Change::Job { .. }) => {}
+                        Err(error) => {
+                            monitor_error = Some(format!(
+                                "Live updates unavailable: {error}. Press r to retry."
+                            ));
+                            events_rx = None;
+                            break;
+                        }
+                    }
+                }
+            }
             activate_queued_action_refresh(
                 &mut refresh_requested,
                 &mut queued_action_refresh_deadline,
@@ -631,7 +651,7 @@ pub fn run() -> Result<()> {
                     last_load_error,
                     last_load_error_message.as_deref(),
                     refresh_requested,
-                    &status_line,
+                    monitor_error.as_deref().unwrap_or(&status_line),
                     status_line_overrides_stale,
                     confirmation.as_ref(),
                     &config,
@@ -721,6 +741,10 @@ pub fn run() -> Result<()> {
                                 &mut status_line,
                                 &mut status_line_overrides_stale,
                             );
+                            if !config.debug_tui && events_rx.is_none() {
+                                monitor_error = None;
+                                events_rx = Some(spawn_monitor(config.scope));
+                            }
                             queued_action_refresh_deadline = None;
                             refresh_requested = true;
                             if matches!(view_mode, ViewMode::Detail)

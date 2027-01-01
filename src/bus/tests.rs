@@ -15,10 +15,16 @@
 */
 
 use super::*;
-use zbus::message::{Flags, Header};
+use std::{sync::mpsc, thread};
+use zbus::{
+    message::{Flags, Header},
+    zvariant::{ObjectPath, Value},
+};
 
 const DEMO: &str = "demo.service";
 const PATH: &str = "/org/freedesktop/systemd1/unit/demo_2eservice";
+const JOB: &str = "/org/freedesktop/systemd1/job/7";
+
 struct Unit;
 
 #[zbus::interface(name = "org.freedesktop.systemd1.Unit")]
@@ -41,6 +47,7 @@ fn interactive(h: Header<'_>) -> bool {
 
 #[zbus::interface(name = "org.freedesktop.systemd1.Manager")]
 impl Manager {
+    fn subscribe(&self) {}
     fn list_units_by_patterns(
         &self,
         states: Vec<String>,
@@ -89,18 +96,61 @@ impl Manager {
 #[ignore = "run under dbus-run-session with a private session bus"]
 fn private_manager() -> Result<()> {
     // Test builds address a dedicated name even on a bus with a running manager.
-    let _server = Builder::session()?
+    let server = Builder::session()?
         .serve_at(ROOT, Manager)?
         .serve_at(PATH, Unit)?
         .name(NAME)?
         .build()?;
     let scope = Scope::User;
+    let (tx, rx) = mpsc::channel();
+    let listener = thread::spawn(move || monitor(scope, |event| tx.send(event).is_ok()));
+    let receive = || rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    assert_eq!(receive(), Change::Refresh);
     assert_eq!(fetch_services(scope, false)?[0].unit, DEMO);
     assert_eq!(fetch_unit_files(scope)?[0].unit_file, DEMO);
     assert_eq!(select_start_stop_action(scope, DEMO)?, UnitAction::Stop);
     assert_eq!(
         select_enable_disable_action(scope, DEMO)?,
         UnitAction::DisableRuntime
+    );
+    let changes = HashMap::from([("ActiveState", Value::from("inactive"))]);
+    let invalidated: Vec<&str> = vec![];
+    server.emit_signal(
+        None::<&str>,
+        PATH,
+        "org.freedesktop.DBus.Properties",
+        "PropertiesChanged",
+        &(UNIT, changes, invalidated),
+    )?;
+    assert_eq!(receive(), Change::Refresh);
+    let path = JOB.to_string();
+    server.emit_signal(
+        None::<&str>,
+        ROOT,
+        MANAGER,
+        "JobRemoved",
+        &(7u32, ObjectPath::try_from(JOB)?, DEMO, "failed"),
+    )?;
+    assert_eq!(
+        receive(),
+        Change::Job {
+            path,
+            result: "failed".into()
+        }
+    );
+
+    server.release_name(NAME)?;
+    assert!(
+        rx.recv_timeout(Duration::from_secs(3)).unwrap_err()
+            == mpsc::RecvTimeoutError::Disconnected
+    );
+    assert!(
+        listener
+            .join()
+            .unwrap()
+            .unwrap_err()
+            .to_string()
+            .contains("manager changed")
     );
     Ok(())
 }

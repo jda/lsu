@@ -20,10 +20,12 @@ use crate::{
     systemd::{action_for_start_stop_states, action_for_unit_file_state},
     types::{Scope, SystemctlUnit, UnitAction, UnitFileEntry},
 };
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use std::{collections::HashMap, path::Path, time::Duration};
 use zbus::{
-    blocking::{Proxy, connection::Builder},
+    MatchRule, Message,
+    blocking::{MessageIterator, Proxy, connection::Builder, fdo::DBusProxy},
+    message::Type,
     zvariant::{OwnedObjectPath, OwnedValue},
 };
 
@@ -127,6 +129,103 @@ pub fn select_start_stop_action(scope: Scope, unit: &str) -> Result<UnitAction> 
 pub fn select_enable_disable_action(scope: Scope, unit: &str) -> Result<UnitAction> {
     let state: String = manager(scope, read_timeout())?.call("GetUnitFileState", &(unit,))?;
     action_for_unit_file_state(&state)
+}
+
+#[derive(Debug, PartialEq)]
+pub(crate) enum Change {
+    Refresh,
+    Job { path: String, result: String },
+}
+
+fn change(msg: &Message) -> Result<Option<Change>> {
+    let header = msg.header();
+    let interface = header.interface().map(|v| v.as_str());
+    let member = header.member().map(|v| v.as_str());
+    let body = msg.body();
+    match (interface, member) {
+        (Some(MANAGER), Some("UnitNew" | "UnitRemoved")) => {
+            let (unit, _): (&str, OwnedObjectPath) = body.deserialize()?;
+            if !unit.ends_with(".service") {
+                return Ok(None);
+            }
+        }
+        (Some(MANAGER), Some("UnitFilesChanged" | "Reloading")) => {}
+        (Some(MANAGER), Some("JobRemoved")) => {
+            let (_, path, unit, result): (u32, OwnedObjectPath, &str, String) =
+                body.deserialize()?;
+            if unit.ends_with(".service") {
+                return Ok(Some(Change::Job {
+                    path: path.to_string(),
+                    result,
+                }));
+            }
+            return Ok(None);
+        }
+        (Some("org.freedesktop.DBus.Properties"), Some("PropertiesChanged")) => {
+            if !header
+                .path()
+                .is_some_and(|p| p.as_str().ends_with("_2eservice"))
+            {
+                return Ok(None);
+            }
+            let (iface, changed, invalidated): (&str, HashMap<&str, OwnedValue>, Vec<&str>) =
+                body.deserialize()?;
+            if iface != UNIT
+                || !["ActiveState", "SubState", "LoadState", "Description"]
+                    .iter()
+                    .any(|key| changed.contains_key(key) || invalidated.contains(key))
+            {
+                return Ok(None);
+            }
+        }
+        _ => return Ok(None),
+    }
+    Ok(Some(Change::Refresh))
+}
+
+pub(crate) fn monitor(scope: Scope, mut notify: impl FnMut(Change) -> bool) -> Result<()> {
+    let manager = manager(scope, read_timeout())?;
+    let conn = manager.connection();
+    let bus = DBusProxy::new(conn)?;
+    let owner_change = MatchRule::builder()
+        .msg_type(Type::Signal)
+        .sender("org.freedesktop.DBus")?
+        .interface("org.freedesktop.DBus")?
+        .member("NameOwnerChanged")?
+        .arg(0, NAME)?
+        .build();
+    bus.add_match_rule(owner_change.clone())?;
+    let owner = bus.get_name_owner(NAME.try_into()?)?;
+    let rule = MatchRule::builder()
+        .msg_type(Type::Signal)
+        .sender(owner.as_str())?
+        .path_namespace(ROOT)?
+        .build();
+    bus.add_match_rule(rule.clone())?;
+    let signals = MessageIterator::from(conn);
+    manager.call::<_, _, ()>("Subscribe", &())?;
+    // Request the first snapshot only after subscriptions are active.
+    if !notify(Change::Refresh) {
+        return Ok(());
+    }
+    for signal in signals {
+        let signal = signal?;
+        if owner_change.matches(&signal)?
+            && signal
+                .header()
+                .sender()
+                .is_some_and(|sender| sender.as_str() == "org.freedesktop.DBus")
+        {
+            bail!("systemd manager changed")
+        }
+        if rule.matches(&signal)?
+            && let Some(event) = change(&signal)?
+            && !notify(event)
+        {
+            return Ok(());
+        }
+    }
+    bail!("systemd signal stream disconnected")
 }
 
 #[cfg(test)]
