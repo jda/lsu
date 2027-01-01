@@ -38,16 +38,18 @@ fn prefer_terminal(has: impl Fn(&str) -> bool) -> bool {
         || !(has("WAYLAND_DISPLAY") || has("DISPLAY"))
 }
 
+fn needs_authorization(scope: Scope, is_root: bool) -> bool {
+    matches!(scope, Scope::System) && !is_root
+}
+
 pub(crate) fn terminal_required(scope: Scope) -> bool {
-    matches!(scope, Scope::System)
-        && !Uid::effective().is_root()
+    needs_authorization(scope, Uid::effective().is_root())
         && prefer_terminal(|key| std::env::var_os(key).is_some_and(|value| !value.is_empty()))
 }
 
 impl Agent {
     pub(crate) fn start(scope: Scope) -> Result<Option<Self>> {
-        if matches!(scope, Scope::User) || Uid::effective().is_root() || !io::stdin().is_terminal()
-        {
+        if !needs_authorization(scope, Uid::effective().is_root()) || !io::stdin().is_terminal() {
             return Ok(None);
         }
         // A graphical agent or an existing authorization may suffice without pkttyagent.
@@ -110,8 +112,11 @@ mod tests {
     }
 
     #[test]
-    fn user_actions_never_spawn_an_agent() {
-        assert!(Agent::start(Scope::User).unwrap().is_none());
+    fn only_non_root_system_actions_need_authorization() {
+        assert!(needs_authorization(Scope::System, false));
+        assert!(!needs_authorization(Scope::User, false));
+        assert!(!needs_authorization(Scope::System, true));
+        assert!(!needs_authorization(Scope::User, true));
     }
 
     #[test]

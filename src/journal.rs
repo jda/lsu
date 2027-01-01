@@ -199,25 +199,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn missing_unit_is_not_an_error() {
-        for scope in [Scope::System, Scope::User] {
-            let mut journal = Journal::open(scope).unwrap();
-            assert!(
-                journal
-                    .latest("lsu-nonexistent-test.service")
-                    .unwrap()
-                    .is_none()
-            );
-            assert!(
-                journal
-                    .history("lsu-nonexistent-test.service", 3)
-                    .unwrap()
-                    .is_empty()
-            );
-        }
-    }
-
-    #[test]
     #[ignore = "requires SYSTEMD_JOURNAL_REMOTE pointing to systemd-journal-remote"]
     fn follow_and_history_use_independent_cursors() {
         use std::{
@@ -244,23 +225,46 @@ mod tests {
             assert!(child.wait().unwrap().success());
         };
         let name = "demo.service";
-        append(1, "_SYSTEMD_UNIT=demo.service\nMESSAGE=first");
+        append(
+            1,
+            "_UID=1000\n_SYSTEMD_USER_UNIT=user.service\nMESSAGE=user",
+        );
+        append(2, "_SYSTEMD_UNIT=old.service\nMESSAGE=historical");
         let open = || {
             OpenDirectoryOptions::default()
                 .open_directory(dir.to_str().unwrap())
                 .unwrap()
         };
         let mut follower = Follower::from_tail(open(), Scope::System).unwrap();
-        let mut reader = Journal::open(Scope::System).unwrap();
-        reader.inner = open();
+        let open_reader = |scope| Journal {
+            inner: open(),
+            scope,
+            uid: "1000".into(),
+            dump_uid: None,
+        };
+        let mut user = open_reader(Scope::User);
+        assert_eq!(
+            user.latest("user.service").unwrap().unwrap().message,
+            "user"
+        );
+        assert!(user.latest("old.service").unwrap().is_none());
+        assert!(user.history("old.service", 3).unwrap().is_empty());
+
+        let mut reader = open_reader(Scope::System);
+        assert!(reader.latest(name).unwrap().is_none());
+        assert!(reader.history(name, 3).unwrap().is_empty());
+        append(3, "_SYSTEMD_UNIT=demo.service\nMESSAGE=first");
         assert_eq!(reader.latest(name).unwrap().unwrap().message, "first");
         append(
-            2,
+            4,
             "_SYSTEMD_CGROUP=/init.scope\nUNIT=demo.service\nMESSAGE=second",
         );
-        append(3, "_UID=1000\nUNIT=demo.service\nMESSAGE=untrusted");
-        let watched = HashSet::from([name.to_string()]);
-        assert!((0..10).any(|_| follower.changed(&watched).unwrap() == watched));
+        append(5, "_UID=1000\nUNIT=demo.service\nMESSAGE=untrusted");
+        let watched = HashSet::from(["old.service".to_string(), name.to_string()]);
+        let changed = (0..10)
+            .map(|_| follower.changed(&watched).unwrap())
+            .find(|units| !units.is_empty());
+        assert_eq!(changed, Some(HashSet::from([name.to_string()])));
         let history = reader.history(name, 3).unwrap();
         assert_eq!(
             history
