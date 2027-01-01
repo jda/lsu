@@ -30,6 +30,20 @@ use std::{
 
 pub(crate) struct Agent(Child);
 
+// tmux panes may have no logind session even when the server was started over SSH.
+fn prefer_terminal(has: impl Fn(&str) -> bool) -> bool {
+    ["SSH_CONNECTION", "SSH_TTY", "SSH_CLIENT", "TMUX", "STY"]
+        .iter()
+        .any(|key| has(key))
+        || !(has("WAYLAND_DISPLAY") || has("DISPLAY"))
+}
+
+pub(crate) fn terminal_required(scope: Scope) -> bool {
+    matches!(scope, Scope::System)
+        && !Uid::effective().is_root()
+        && prefer_terminal(|key| std::env::var_os(key).is_some_and(|value| !value.is_empty()))
+}
+
 impl Agent {
     pub(crate) fn start(scope: Scope) -> Result<Option<Self>> {
         if matches!(scope, Scope::User) || Uid::effective().is_root() || !io::stdin().is_terminal()
@@ -46,14 +60,18 @@ impl Agent {
         .find(|path| std::path::Path::new(path).is_file()) else {
             return Ok(None);
         };
-        Self::register(Command::new(path))
+        let mut command = Command::new(path);
+        if !terminal_required(scope) {
+            command.arg("--fallback");
+        }
+        Self::register(command)
     }
 
     fn register(mut command: Command) -> Result<Option<Self>> {
         // pkttyagent closes this descriptor once registration is complete.
         let mut agent = Self(
             command
-                .args(["--fallback", "--notify-fd", "1"])
+                .args(["--notify-fd", "1"])
                 .stdout(Stdio::piped())
                 .spawn()?,
         );
@@ -81,16 +99,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn desktop_only_takes_priority_in_direct_graphical_terminals() {
+        let terminal = |vars: &[&str]| prefer_terminal(|key| vars.contains(&key));
+        assert!(!terminal(&["WAYLAND_DISPLAY"]));
+        assert!(!terminal(&["DISPLAY"]));
+        assert!(terminal(&["SSH_CONNECTION", "DISPLAY"]));
+        assert!(terminal(&["SSH_TTY", "TMUX", "WAYLAND_DISPLAY"]));
+        assert!(terminal(&["TMUX", "WAYLAND_DISPLAY"]));
+        assert!(terminal(&[]));
+    }
+
+    #[test]
     fn user_actions_never_spawn_an_agent() {
         assert!(Agent::start(Scope::User).unwrap().is_none());
     }
 
     #[test]
-    fn agent_is_reaped_on_drop() {
+    fn terminal_agent_takes_priority_and_is_reaped_on_drop() {
         let mut command = Command::new("sh");
         command.args([
             "-c",
-            r#"test "$*" = "--fallback --notify-fd 1" || exit 1; exec 1>&-; exec sleep 10"#,
+            r#"test "$*" = "--notify-fd 1" || exit 1; exec 1>&-; exec sleep 10"#,
             "agent",
         ]);
         let agent = Agent::register(command).unwrap().unwrap();

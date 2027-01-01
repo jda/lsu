@@ -17,7 +17,7 @@
 //! Native systemd manager calls and state notifications.
 
 use crate::{
-    agent::Agent,
+    agent::{Agent, terminal_required},
     systemd::{action_for_start_stop_states, action_for_unit_file_state},
     types::{Scope, SystemctlUnit, UnitAction, UnitFileEntry},
 };
@@ -142,12 +142,28 @@ pub fn run_unit_action(scope: Scope, unit: &str, action: UnitAction) -> Result<(
 
 pub(crate) fn submit(scope: Scope, unit: &str, action: UnitAction) -> Result<Option<String>> {
     let manager = manager(scope, Duration::from_secs(120))?;
-    let _agent = Agent::start(scope)?;
-    execute(&manager, unit, action)
+    let agent = Agent::start(scope)?;
+    // Without a terminal agent, never ask a remote desktop to authorize the call.
+    let interactive = agent.is_some() || !terminal_required(scope);
+    let result = execute(&manager, unit, action, interactive);
+    if interactive {
+        result
+    } else {
+        result.context("pkttyagent unavailable, interactive authorization disabled")
+    }
 }
 
-fn execute(manager: &Proxy<'_>, unit: &str, action: UnitAction) -> Result<Option<String>> {
-    let flags = MethodFlags::AllowInteractiveAuth.into();
+fn execute(
+    manager: &Proxy<'_>,
+    unit: &str,
+    action: UnitAction,
+    interactive: bool,
+) -> Result<Option<String>> {
+    let flags = if interactive {
+        MethodFlags::AllowInteractiveAuth.into()
+    } else {
+        Default::default()
+    };
     let files = &[unit][..];
     match action {
         UnitAction::Enable => {

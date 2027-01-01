@@ -29,8 +29,10 @@ Run `lsu` as your normal user. It watches the system manager over D-Bus by defau
 Use `lsu --user` for the user manager on the session bus. The list refreshes on
 service changes. Press `r` to retry if the live connection drops.
 
-After you confirm a system action, systemd checks your permissions. Your desktop
-agent or the temporary `pkttyagent` fallback handles any password prompt. The footer
+After you confirm a system action, systemd checks your permissions. Over
+SSH, in tmux or screen, and on text consoles, `lsu` uses `pkttyagent` for terminal
+prompts. Without it, only noninteractive authorization is requested in those
+sessions. Direct graphical terminals prefer the desktop agent. The footer
 reports the job result. Enabling or disabling a service also reloads the
 manager. If the reload fails, the unit file changes may already be in effect on disk.
 
