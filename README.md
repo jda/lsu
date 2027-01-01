@@ -37,6 +37,11 @@ reports the job result. Enabling or disabling a service also reloads the
 manager and checks the resulting unit file state. If the reload fails, the unit
 file changes may already be in effect on disk.
 
+If the filesystem holding the enablement links is read-only, `e` shows the
+affected directory before confirmation or authentication. Persistent and runtime
+links are checked separately for each manager. Starting, stopping, and restarting
+services still work independently of enablement.
+
 Log previews follow the local journal through
 `libsystemd`. Refreshing the service list keeps cached previews. Opening a service
 reads up to 300 messages with a separate journal cursor.

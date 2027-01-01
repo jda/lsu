@@ -226,3 +226,40 @@ fn private_manager() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn only_file_actions_check_their_target_mount() {
+    for action in [UnitAction::Start, UnitAction::Stop, UnitAction::Restart] {
+        assert!(enablement_dir(Scope::System, action).is_none());
+    }
+    for action in [UnitAction::Enable, UnitAction::Disable] {
+        assert_eq!(
+            enablement_dir(Scope::System, action).unwrap(),
+            Path::new("/etc/systemd/system")
+        );
+    }
+    assert_eq!(
+        enablement_dir(Scope::System, UnitAction::DisableRuntime).unwrap(),
+        Path::new("/run/systemd/system")
+    );
+}
+
+#[test]
+fn mount_check_follows_symlinks_and_missing_subdirectories() {
+    let dir = std::env::temp_dir().join(format!("lsu-mount-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let link = dir.join("units");
+    let target = if Path::new("/sys").is_dir() {
+        "/sys"
+    } else {
+        "/"
+    };
+    std::os::unix::fs::symlink(target, &link).unwrap();
+    let expected = statvfs(target)
+        .unwrap()
+        .flags()
+        .contains(FsFlags::ST_RDONLY);
+    assert_eq!(read_only_mount(&link.join("missing/child")), expected);
+    assert!(!read_only_mount(&dir.join("missing/child")));
+    std::fs::remove_dir_all(dir).unwrap();
+}

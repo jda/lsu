@@ -1176,7 +1176,7 @@ mod tests {
                 error: "boom".to_string(),
             },
         ));
-        assert!(status_line.contains("failed to inspect demo.service: boom"));
+        assert!(status_line.contains("action unavailable for demo.service: boom"));
         assert!(override_stale);
     }
 

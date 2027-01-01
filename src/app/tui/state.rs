@@ -98,7 +98,7 @@ pub fn action_error_status_text(
 /// Build the footer status text after resolving an action target fails.
 pub fn action_resolution_error_status_text(rows: usize, unit: &str, error: &str) -> String {
     format!(
-        "{MODE_LABEL}: {rows} | failed to inspect {}: {} | {}",
+        "{MODE_LABEL}: {rows} | action unavailable for {}: {} | {}",
         unit,
         error,
         list_controls_text()
@@ -182,7 +182,7 @@ mod tests {
     #[test]
     fn action_resolution_error_status_mentions_unit() {
         let s = action_resolution_error_status_text(2, "demo.service", "state error");
-        assert!(s.contains("failed to inspect demo.service: state error"));
+        assert!(s.contains("action unavailable for demo.service: state error"));
     }
 
     #[test]

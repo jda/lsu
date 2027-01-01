@@ -22,7 +22,15 @@ use crate::{
     types::{Scope, SystemctlUnit, UnitAction, UnitFileEntry},
 };
 use anyhow::{Context, Result, bail};
-use std::{collections::HashMap, path::Path, time::Duration};
+use nix::{
+    errno::Errno,
+    sys::statvfs::{FsFlags, statvfs},
+};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 use zbus::{
     MatchRule, Message,
     blocking::{MessageIterator, Proxy, connection::Builder, fdo::DBusProxy},
@@ -132,7 +140,53 @@ pub fn select_start_stop_action(scope: Scope, unit: &str) -> Result<UnitAction> 
 /// Resolve persistent and runtime enablement via the manager.
 pub fn select_enable_disable_action(scope: Scope, unit: &str) -> Result<UnitAction> {
     let state: String = manager(scope, read_timeout())?.call("GetUnitFileState", &(unit,))?;
-    action_for_unit_file_state(&state)
+    let action = action_for_unit_file_state(&state)?;
+    check_enablement_mount(scope, action)?;
+    Ok(action)
+}
+
+fn enablement_dir(scope: Scope, action: UnitAction) -> Option<PathBuf> {
+    let runtime = match action {
+        UnitAction::Enable | UnitAction::Disable => false,
+        UnitAction::DisableRuntime => true,
+        UnitAction::Start | UnitAction::Stop | UnitAction::Restart => return None,
+    };
+    let absolute = |name| {
+        std::env::var_os(name)
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+    };
+    match (scope, runtime) {
+        (Scope::System, false) => Some("/etc/systemd/system".into()),
+        (Scope::System, true) => Some("/run/systemd/system".into()),
+        (Scope::User, false) => Some(
+            absolute("XDG_CONFIG_HOME")
+                .or_else(|| absolute("HOME").map(|home| home.join(".config")))?
+                .join("systemd/user"),
+        ),
+        (Scope::User, true) => Some(absolute("XDG_RUNTIME_DIR")?.join("systemd/user")),
+    }
+}
+
+// The manager can create missing directories. Only a confirmed read-only mount blocks the request.
+fn read_only_mount(directory: &Path) -> bool {
+    for path in directory.ancestors() {
+        match statvfs(path) {
+            Ok(fs) => return fs.flags().contains(FsFlags::ST_RDONLY),
+            Err(Errno::ENOENT) => continue,
+            Err(_) => return false,
+        }
+    }
+    false
+}
+
+fn check_enablement_mount(scope: Scope, action: UnitAction) -> Result<()> {
+    if let Some(dir) = enablement_dir(scope, action)
+        && read_only_mount(&dir)
+    {
+        bail!("read-only filesystem at {}", dir.display())
+    }
+    Ok(())
 }
 
 /// Submit a confirmed service action.
@@ -141,6 +195,7 @@ pub fn run_unit_action(scope: Scope, unit: &str, action: UnitAction) -> Result<(
 }
 
 pub(crate) fn submit(scope: Scope, unit: &str, action: UnitAction) -> Result<Option<String>> {
+    check_enablement_mount(scope, action)?;
     let manager = manager(scope, Duration::from_secs(120))?;
     let agent = Agent::start(scope)?;
     // Without a terminal agent, never ask a remote desktop to authorize the call.
