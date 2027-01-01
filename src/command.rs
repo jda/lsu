@@ -29,8 +29,15 @@ use std::process::{Command, ExitStatus, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-const ALLOWED_BINARIES: [&str; 2] = ["systemctl", "journalctl"];
-const TRUSTED_DIRS: [&str; 5] = ["/usr/bin", "/bin", "/usr/sbin", "/sbin", "/usr/local/bin"];
+const ALLOWED_BINARIES: [&str; 1] = ["systemctl"];
+const TRUSTED_DIRS: [&str; 6] = [
+    "/usr/bin",
+    "/bin",
+    "/usr/sbin",
+    "/sbin",
+    "/usr/local/bin",
+    "/run/current-system/systemd/bin",
+];
 const DEFAULT_CMD_TIMEOUT_SECS: u64 = 5;
 
 /// Structured subprocess failure modes.
@@ -262,12 +269,7 @@ fn resolve_trusted_binary_in(
         }
     }
 
-    if binary == "systemctl" {
-        Err(anyhow!("no systemctl command found, do use systemd?"))
-    } else {
-        // ALLOWED_BINARIES gate above leaves only journalctl here.
-        Err(anyhow!("no journalctl command found, do use systemd?"))
-    }
+    Err(anyhow!("no systemctl command found, do use systemd?"))
 }
 
 fn canonical_trusted_roots(trusted_dirs: &[PathBuf], path_entries: &[PathBuf]) -> Vec<PathBuf> {
@@ -512,7 +514,7 @@ mod tests {
     #[test]
     fn resolve_trusted_binary_rejects_untrusted_path() {
         let untrusted = unique_temp_dir("untrusted-only");
-        let untrusted_bin = untrusted.join("journalctl");
+        let untrusted_bin = untrusted.join("systemctl");
         make_exec(&untrusted_bin);
 
         #[cfg(unix)]
@@ -523,7 +525,7 @@ mod tests {
         }
 
         let err = resolve_trusted_binary_in(
-            "journalctl",
+            "systemctl",
             Some(OsStr::new(untrusted.to_string_lossy().as_ref()).to_owned()),
             &[],
         )
@@ -531,7 +533,7 @@ mod tests {
 
         assert!(
             err.to_string()
-                .contains("no journalctl command found, do use systemd?")
+                .contains("no systemctl command found, do use systemd?")
         );
         let _ = fs::remove_dir_all(untrusted);
     }

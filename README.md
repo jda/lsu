@@ -20,10 +20,13 @@
 ## Dependencies
 
 - any GNU/Linux system with `systemd` obviously
-- `systemctl` and `journalctl` available in `$PATH`
+- `systemctl` and `libsystemd` at runtime
+- `pkg-config` and the libsystemd development files for source builds (e.g. `libsystemd-dev` on Debian)
 - Some current Rust stable toolchain (Rust 2024 edition, Cargo)
 
-Core crates: `ratatui`, `crossterm`, `serde`, `serde_json`, `anyhow`.
+Service state and actions use `systemctl`. Log previews follow the local journal through
+`libsystemd`. Refreshing the service list keeps cached previews. Opening a service
+reads up to 300 messages with a separate journal cursor.
 
 ## Installation
 

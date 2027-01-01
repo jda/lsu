@@ -23,8 +23,8 @@ use std::{
 };
 
 use crate::{
-    rows::{seed_logs_from_previous, sort_rows, status_dot},
-    systemd::{action_for_start_stop_states, action_for_unit_file_state},
+    rows::{sort_rows, status_dot},
+    services::{action_for_start_stop_states, action_for_unit_file_state},
     types::{
         ActionResolutionRequest, ConfirmationState, DetailLogEntry, SortMode, UnitAction, UnitRow,
         WorkerMsg,
@@ -323,11 +323,10 @@ pub(super) fn run_debug_unit_action(
 }
 
 /// Spawn a background worker that emits fake rows and fake preview logs.
-pub(super) fn spawn_debug_refresh_worker(previous_rows: Vec<UnitRow>) -> Receiver<WorkerMsg> {
+pub(super) fn spawn_debug_refresh_worker() -> Receiver<WorkerMsg> {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
         let mut rows = build_debug_rows();
-        seed_logs_from_previous(&mut rows, &previous_rows);
         sort_rows(&mut rows, SortMode::Status);
         let total = rows.len();
 
@@ -471,7 +470,7 @@ mod tests {
 
     #[test]
     fn spawn_debug_refresh_worker_emits_units_progress_and_finished() {
-        let rx = spawn_debug_refresh_worker(Vec::new());
+        let rx = spawn_debug_refresh_worker();
         let total = match rx
             .recv_timeout(Duration::from_millis(500))
             .expect("units message")

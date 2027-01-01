@@ -14,426 +14,184 @@
    limitations under the License.
 */
 
-//! `journalctl` integration and log parsing helpers.
-//!
-//! Timeout behavior is deadline-based and coordinated around channel receive
-//! deadlines for streaming reads, with periodic `try_wait` checks for process
-//! completion timeouts.
+//! Native, scoped access to service logs. Each reader owns its cursor.
 
+use crate::types::Scope;
 use anyhow::Result;
-#[cfg(not(test))]
-use anyhow::{Context, bail};
-use std::collections::{HashMap, HashSet};
-#[cfg(not(test))]
-use std::io::{BufRead, BufReader, Read};
-#[cfg(not(test))]
-use std::process::{Command, Stdio};
-#[cfg(not(test))]
-use std::sync::mpsc;
-#[cfg(not(test))]
-use std::thread;
-#[cfg(not(test))]
-use std::time::{Duration, Instant};
+use nix::unistd::{Uid, User};
+use std::{
+    collections::HashSet,
+    time::{Duration, SystemTime},
+};
+use systemd::journal::{Journal as Native, OpenOptions};
 
-#[cfg(not(test))]
-use crate::command::{CommandExecError, cmd_stdout, command_timeout, resolve_trusted_binary};
-use crate::types::{DetailLogEntry, Scope};
-
-const BATCH_MIN_LINES: usize = 200;
-const BATCH_PER_UNIT_LINES: usize = 20;
-const BATCH_MAX_LINES: usize = 4000;
-#[cfg(not(test))]
-const BATCH_MAX_ATTEMPTS: usize = 3;
-
-/// Fetch the latest log message text for one systemd unit.
-#[cfg(not(test))]
-pub fn last_log_line(scope: Scope, unit: &str) -> Result<String> {
-    let journalctl = resolve_trusted_binary("journalctl")?;
-    let mut cmd = Command::new(journalctl);
-    cmd.arg(scope.as_systemd_arg())
-        .arg("-u")
-        .arg(unit)
-        .arg("-n")
-        .arg("1")
-        .arg("--no-pager")
-        .arg("-o")
-        .arg("cat");
-    let mut line = match cmd_stdout(&mut cmd) {
-        Ok(line) => line,
-        Err(CommandExecError::Timeout { .. }) => {
-            bail!(
-                "journalctl last line timed out after {}s for {}",
-                command_timeout().as_secs(),
-                unit
-            )
-        }
-        Err(e) => return Err(e).context("journalctl last line failed"),
-    };
-    line = line.lines().next().unwrap_or("").trim().to_string();
-    Ok(line)
+/// One journal record, including multiline messages.
+#[derive(Debug)]
+pub struct LogEntry {
+    /// Time the journal received the entry.
+    pub timestamp: SystemTime,
+    /// Text of the MESSAGE field.
+    pub message: String,
 }
 
-#[cfg(test)]
-/// Test-build stub for one-line log lookup.
-pub fn last_log_line(_scope: Scope, _unit: &str) -> Result<String> {
-    Ok(String::new())
-}
-
-/// Parse newline-delimited `journalctl -o json` output and pick the latest non-empty message per unit.
-pub fn parse_latest_logs_from_journal_json(
+/// A reverse reader for previews and history.
+pub struct Journal {
+    inner: Native,
     scope: Scope,
-    output: &str,
-    wanted: &HashSet<String>,
-) -> HashMap<String, String> {
-    parse_latest_logs_lines(scope, output.lines(), wanted, usize::MAX)
+    uid: String,
+    dump_uid: Option<String>,
 }
 
-fn absorb_latest_log_line(
-    scope: Scope,
-    line: &str,
-    wanted: &HashSet<String>,
-    latest: &mut HashMap<String, String>,
-) {
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
-        return;
-    };
+fn open(scope: Scope) -> Result<Native> {
+    Ok(OpenOptions::default()
+        .local_only(true)
+        .system(matches!(scope, Scope::System))
+        .current_user(matches!(scope, Scope::User))
+        .open()?)
+}
 
-    let Some(unit) = unit_from_journal_entry_for_scope(scope, &value) else {
-        return;
-    };
+const SYSTEM_FIELDS: [&str; 4] = [
+    "_SYSTEMD_UNIT",
+    "UNIT",
+    "OBJECT_SYSTEMD_UNIT",
+    "COREDUMP_UNIT",
+];
+const USER_FIELDS: [&str; 4] = [
+    "_SYSTEMD_USER_UNIT",
+    "USER_UNIT",
+    "OBJECT_SYSTEMD_USER_UNIT",
+    "COREDUMP_USER_UNIT",
+];
 
-    if !wanted.contains(unit) || latest.contains_key(unit) {
-        return;
+impl Journal {
+    /// Open a journal for the given manager.
+    pub fn open(scope: Scope) -> Result<Self> {
+        let dump_uid = match scope {
+            Scope::System => User::from_name("systemd-coredump")?.map(|u| u.uid.to_string()),
+            Scope::User => None,
+        };
+        Ok(Self {
+            inner: open(scope)?,
+            scope,
+            uid: Uid::current().to_string(),
+            dump_uid,
+        })
     }
 
-    let message = value
-        .get("MESSAGE")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .trim()
-        .to_string();
-    if message.is_empty() {
-        return;
-    }
-
-    latest.insert(unit.to_string(), message);
-}
-
-/// Parse line-delimited journal JSON with an explicit max-line budget.
-pub fn parse_latest_logs_lines<'a, I>(
-    scope: Scope,
-    lines: I,
-    wanted: &HashSet<String>,
-    max_lines: usize,
-) -> HashMap<String, String>
-where
-    I: IntoIterator<Item = &'a str>,
-{
-    let mut latest = HashMap::new();
-    for line in lines.into_iter().take(max_lines) {
-        absorb_latest_log_line(scope, line, wanted, &mut latest);
-
-        if latest.len() == wanted.len() {
-            break;
-        }
-    }
-    latest
-}
-
-fn unit_from_journal_entry_for_scope(scope: Scope, value: &serde_json::Value) -> Option<&str> {
-    const SYSTEM_UNIT_FIELDS: [&str; 7] = [
-        "_SYSTEMD_UNIT",
-        "UNIT",
-        "USER_UNIT",
-        "OBJECT_SYSTEMD_UNIT",
-        "COREDUMP_UNIT",
-        "COREDUMP_USER_UNIT",
-        "_SYSTEMD_USER_UNIT",
-    ];
-    const USER_UNIT_FIELDS: [&str; 8] = [
-        "_SYSTEMD_USER_UNIT",
-        "USER_UNIT",
-        "UNIT",
-        "OBJECT_SYSTEMD_USER_UNIT",
-        "OBJECT_SYSTEMD_UNIT",
-        "COREDUMP_USER_UNIT",
-        "COREDUMP_UNIT",
-        "_SYSTEMD_UNIT",
-    ];
-    let fields: &[&str] = match scope {
-        Scope::System => &SYSTEM_UNIT_FIELDS,
-        Scope::User => &USER_UNIT_FIELDS,
-    };
-    for field in fields {
-        if let Some(unit) = value.get(field).and_then(|v| v.as_str()) {
-            return Some(unit);
-        }
-    }
-    None
-}
-
-/// Build a journal query by repeating `-u <unit>` to preserve journalctl's native
-/// unit matching semantics, including manager-generated entries tied to a unit.
-#[cfg(not(test))]
-fn append_unit_matches(cmd: &mut Command, unit_names: &[String]) {
-    for unit in unit_names {
-        cmd.arg("-u").arg(unit);
-    }
-}
-
-/// Compute a bounded line budget for one batched journal attempt.
-pub fn batch_line_budget(unit_count: usize, attempt: usize) -> usize {
-    let base = std::cmp::max(
-        BATCH_MIN_LINES,
-        unit_count.saturating_mul(BATCH_PER_UNIT_LINES),
-    );
-    let growth = 1usize << attempt.min(10);
-    std::cmp::min(base.saturating_mul(growth), BATCH_MAX_LINES)
-}
-
-#[cfg(not(test))]
-fn remaining_timeout(deadline: Instant) -> Result<Duration> {
-    let now = Instant::now();
-    if now >= deadline {
-        bail!(
-            "journalctl batch query timed out after {}s",
-            command_timeout().as_secs()
-        );
-    }
-    Ok(deadline.saturating_duration_since(now))
-}
-
-#[cfg(not(test))]
-fn wait_child_with_timeout(mut child: std::process::Child, deadline: Instant) -> Result<()> {
-    loop {
-        if let Some(status) = child.try_wait()? {
-            if status.success() {
-                return Ok(());
+    fn select(&mut self, unit: &str) -> Result<()> {
+        let j = &mut self.inner;
+        j.process()?;
+        j.match_flush()?;
+        // Match journalctl -u, including trusted records about another unit.
+        match self.scope {
+            Scope::System => {
+                let [direct, manager, object, dump] = SYSTEM_FIELDS;
+                j.match_add(direct, unit)?
+                    .match_or()?
+                    .match_add(manager, unit)?
+                    .match_add("_SYSTEMD_CGROUP", "/init.scope")?
+                    .match_or()?
+                    .match_add(object, unit)?
+                    .match_add("_UID", "0")?
+                    .match_or()?
+                    .match_add(dump, unit)?
+                    .match_add("MESSAGE_ID", "fc2e22bc6ee647b6b90729ab34a250b1")?
+                    .match_add("_UID", "0")?;
+                if let Some(uid) = &self.dump_uid {
+                    j.match_add("_UID", uid.as_str())?;
+                }
             }
-            bail!("journalctl exited unsuccessfully (status={status})");
-        }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            bail!(
-                "journalctl batch query timed out after {}s",
-                command_timeout().as_secs()
-            );
-        }
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        thread::sleep(remaining.min(Duration::from_millis(25)));
-    }
-}
-
-#[cfg(not(test))]
-fn stream_batch_latest_logs(
-    scope: Scope,
-    unit_names: &[String],
-    line_budget: usize,
-) -> Result<HashMap<String, String>> {
-    let wanted: HashSet<String> = unit_names.iter().cloned().collect();
-    let journalctl = resolve_trusted_binary("journalctl")?;
-    let mut cmd = Command::new(journalctl);
-    cmd.arg(scope.as_systemd_arg())
-        .arg("--no-pager")
-        .arg("-o")
-        .arg("json")
-        .arg("-r")
-        .arg("-n")
-        .arg(line_budget.to_string());
-    append_unit_matches(&mut cmd, unit_names);
-
-    let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
-    let stdout = child.stdout.take().context("missing stdout pipe")?;
-    let mut stderr = child.stderr.take().context("missing stderr pipe")?;
-    let deadline = Instant::now() + command_timeout();
-
-    let (line_tx, line_rx) = mpsc::channel();
-    let read_handle = thread::spawn(move || {
-        let mut reader = BufReader::new(stdout);
-        let mut line = String::new();
-        loop {
-            line.clear();
-            match reader.read_line(&mut line) {
-                Ok(0) => break,
-                Ok(_) => {
-                    let msg = line.trim_end_matches('\n').to_string();
-                    if line_tx.send(msg).is_err() {
-                        break;
+            Scope::User => {
+                for (i, field) in USER_FIELDS.iter().enumerate() {
+                    if i > 0 {
+                        j.match_or()?;
+                    }
+                    j.match_add(field, unit)?
+                        .match_add("_UID", self.uid.as_str())?;
+                    if i >= 2 {
+                        j.match_add("_UID", "0")?;
                     }
                 }
-                Err(_) => break,
             }
         }
-    });
+        j.seek_tail()?;
+        Ok(())
+    }
 
-    let stderr_handle = thread::spawn(move || {
-        let mut buf = String::new();
-        let _ = stderr.read_to_string(&mut buf);
-        buf
-    });
-
-    let mut found = HashMap::new();
-    let mut seen_lines = 0usize;
-    while seen_lines < line_budget && found.len() < wanted.len() {
-        let timeout = match remaining_timeout(deadline) {
-            Ok(timeout) => timeout,
-            Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = read_handle.join();
-                let _ = stderr_handle.join();
-                return Err(e);
+    fn previous(&mut self) -> Result<Option<LogEntry>> {
+        while self.inner.previous()? != 0 {
+            if let Some(field) = self.inner.get_data("MESSAGE")?
+                && let Some(bytes) = field.value()
+                && !bytes.is_empty()
+            {
+                let message = String::from_utf8_lossy(bytes).into_owned();
+                return Ok(Some(LogEntry {
+                    message,
+                    timestamp: self.inner.timestamp()?,
+                }));
             }
+        }
+        Ok(None)
+    }
+
+    /// Read the newest message for one unit.
+    pub fn latest(&mut self, unit: &str) -> Result<Option<LogEntry>> {
+        self.select(unit)?;
+        self.previous()
+    }
+
+    /// Read up to limit messages, newest first.
+    pub fn history(&mut self, unit: &str, limit: usize) -> Result<Vec<LogEntry>> {
+        self.select(unit)?;
+        std::iter::from_fn(|| self.previous().transpose())
+            .take(limit)
+            .collect()
+    }
+}
+
+/// Track changes independently of reverse lookups.
+pub(crate) struct Follower {
+    inner: Native,
+    fields: [&'static str; 4],
+}
+
+impl Follower {
+    pub(crate) fn open(scope: Scope) -> Result<Self> {
+        Self::from_tail(open(scope)?, scope)
+    }
+
+    fn from_tail(mut inner: Native, scope: Scope) -> Result<Self> {
+        inner.seek_tail()?;
+        inner.previous()?;
+        let fields = match scope {
+            Scope::System => SYSTEM_FIELDS,
+            Scope::User => USER_FIELDS,
         };
-        match line_rx.recv_timeout(timeout) {
-            Ok(line) => {
-                absorb_latest_log_line(scope, &line, &wanted, &mut found);
-                seen_lines += 1;
+        Ok(Self { inner, fields })
+    }
+
+    // Field values are hints only. Re-read each affected unit using the trusted filters.
+    pub(crate) fn changed(&mut self, watched: &HashSet<String>) -> Result<HashSet<String>> {
+        let mut changed = HashSet::new();
+        for _ in 0..512 {
+            if self.inner.next()? == 0 {
+                if changed.is_empty() {
+                    self.inner.wait(Some(Duration::from_millis(100)))?;
+                }
+                break;
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = read_handle.join();
-                let _ = stderr_handle.join();
-                bail!(
-                    "journalctl batch query timed out after {}s",
-                    command_timeout().as_secs()
-                );
-            }
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
-        }
-    }
-
-    let terminated_early = found.len() == wanted.len();
-    if terminated_early {
-        let _ = child.kill();
-        let _ = child.wait();
-    } else {
-        wait_child_with_timeout(child, deadline)?;
-    }
-
-    let _ = read_handle.join();
-    let stderr_output = stderr_handle.join().unwrap_or_default();
-    if !terminated_early && (stderr_output.contains("Failed") || stderr_output.contains("failed")) {
-        bail!("journalctl batch query failed: {}", stderr_output.trim());
-    }
-    Ok(found)
-}
-
-/// Fetch latest logs for a batch of units, with per-unit fallback for missing/empty results.
-#[cfg(not(test))]
-pub fn latest_log_lines_batch(
-    scope: Scope,
-    unit_names: &[String],
-) -> Result<HashMap<String, String>> {
-    if unit_names.is_empty() {
-        return Ok(HashMap::new());
-    }
-
-    let mut out = HashMap::new();
-    let mut unresolved: Vec<String> = unit_names.to_vec();
-
-    for attempt in 0..BATCH_MAX_ATTEMPTS {
-        if unresolved.is_empty() {
-            break;
-        }
-        let budget = batch_line_budget(unresolved.len(), attempt);
-        let partial = match stream_batch_latest_logs(scope, &unresolved, budget) {
-            Ok(partial) => partial,
-            Err(_) => break,
-        };
-        for (unit, message) in partial {
-            if !message.trim().is_empty() {
-                out.insert(unit, message);
+            for key in self.fields {
+                if let Some(field) = self.inner.get_data(key)?
+                    && let Some(bytes) = field.value()
+                    && let Ok(unit) = std::str::from_utf8(bytes)
+                    && watched.contains(unit)
+                {
+                    changed.insert(unit.to_owned());
+                }
             }
         }
-        unresolved.retain(|unit| !out.contains_key(unit));
+        Ok(changed)
     }
-
-    for unit in unresolved {
-        if out.get(&unit).is_none_or(|v| v.trim().is_empty()) {
-            out.insert(
-                unit.clone(),
-                last_log_line(scope, &unit).unwrap_or_default(),
-            );
-        }
-    }
-
-    Ok(out)
-}
-
-#[cfg(test)]
-/// Test-build stub for batched log lookup.
-pub fn latest_log_lines_batch(
-    _scope: Scope,
-    _unit_names: &[String],
-) -> Result<HashMap<String, String>> {
-    if _unit_names.iter().any(|u| u == "journal-error.service") {
-        return Err(anyhow::anyhow!("journal test error"));
-    }
-    Ok(_unit_names
-        .iter()
-        .map(|u| (u.clone(), format!("log: {u}")))
-        .collect())
-}
-
-/// Parse `journalctl -o short-iso` output into `{time, log}` rows.
-pub fn parse_journal_short_iso(output: &str) -> Vec<DetailLogEntry> {
-    output
-        .lines()
-        .filter_map(|line| {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                return None;
-            }
-            if let Some((time, log)) = trimmed.split_once(' ') {
-                Some(DetailLogEntry {
-                    time: time.to_string(),
-                    log: log.trim_start().to_string(),
-                })
-            } else {
-                Some(DetailLogEntry {
-                    time: String::new(),
-                    log: trimmed.to_string(),
-                })
-            }
-        })
-        .collect()
-}
-
-/// Fetch timestamped detail logs for a single unit.
-#[cfg(not(test))]
-pub fn fetch_unit_logs(scope: Scope, unit: &str, max_lines: usize) -> Result<Vec<DetailLogEntry>> {
-    let journalctl = resolve_trusted_binary("journalctl")?;
-    let mut cmd = Command::new(journalctl);
-    cmd.arg(scope.as_systemd_arg())
-        .arg("-u")
-        .arg(unit)
-        .arg("-n")
-        .arg(max_lines.to_string())
-        .arg("--no-pager")
-        .arg("-o")
-        .arg("short-iso")
-        .arg("-r");
-    let output = cmd_stdout(&mut cmd)?;
-    Ok(parse_journal_short_iso(&output))
-}
-
-#[cfg(test)]
-/// Test-build stub for detail log fetching.
-pub fn fetch_unit_logs(
-    _scope: Scope,
-    _unit: &str,
-    _max_lines: usize,
-) -> Result<Vec<DetailLogEntry>> {
-    if _unit == "error.service" {
-        return Err(anyhow::anyhow!("detail journal test error"));
-    }
-    Ok(vec![DetailLogEntry {
-        time: "t".to_string(),
-        log: format!("detail: {_unit}"),
-    }])
 }
 
 #[cfg(test)]
@@ -441,210 +199,76 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_latest_logs_per_unit_from_json_lines() {
-        let output = r#"{"_SYSTEMD_UNIT":"a.service","MESSAGE":"newest a"}
-{"_SYSTEMD_UNIT":"b.service","MESSAGE":"newest b"}
-{"_SYSTEMD_UNIT":"a.service","MESSAGE":"older a"}"#;
-        let wanted = HashSet::from(["a.service".to_string(), "b.service".to_string()]);
-        let logs = parse_latest_logs_from_journal_json(Scope::System, output, &wanted);
-        assert_eq!(logs.get("a.service").map(String::as_str), Some("newest a"));
-        assert_eq!(logs.get("b.service").map(String::as_str), Some("newest b"));
+    fn missing_unit_is_not_an_error() {
+        for scope in [Scope::System, Scope::User] {
+            let mut journal = Journal::open(scope).unwrap();
+            assert!(
+                journal
+                    .latest("lsu-nonexistent-test.service")
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(
+                journal
+                    .history("lsu-nonexistent-test.service", 3)
+                    .unwrap()
+                    .is_empty()
+            );
+        }
     }
 
     #[test]
-    fn parses_latest_logs_ignores_invalid_lines_and_missing_fields() {
-        let output = r#"not-json
-{"_SYSTEMD_UNIT":"a.service"}
-{"MESSAGE":"no unit"}
-{"_SYSTEMD_UNIT":"a.service","MESSAGE":"ok"}"#;
-        let wanted = HashSet::from(["a.service".to_string()]);
-        let logs = parse_latest_logs_from_journal_json(Scope::System, output, &wanted);
-        assert_eq!(logs.get("a.service").map(String::as_str), Some("ok"));
-    }
-
-    #[test]
-    fn latest_log_lines_batch_empty_input_returns_empty_map() {
-        let logs = latest_log_lines_batch(Scope::System, &[]).expect("stub should succeed");
-        assert!(logs.is_empty());
-    }
-
-    #[test]
-    fn last_log_line_test_stub_returns_empty_string() {
-        let line = last_log_line(Scope::System, "unit").expect("stub should succeed");
-        assert_eq!(line, "");
-    }
-
-    #[test]
-    fn fetch_unit_logs_test_stub_returns_empty_vec() {
-        let rows = fetch_unit_logs(Scope::System, "unit", 10).expect("stub should succeed");
-        assert_eq!(rows.len(), 1);
-    }
-
-    #[test]
-    fn parse_journal_short_iso_extracts_time_and_message() {
-        let out = "2026-02-24T10:00:00+0000 one log line\nraw-without-timestamp";
-        let rows = parse_journal_short_iso(out);
-        assert_eq!(rows.len(), 2);
-        assert_eq!(rows[0].time, "2026-02-24T10:00:00+0000");
-        assert_eq!(rows[0].log, "one log line");
-        assert_eq!(rows[1].time, "");
-        assert_eq!(rows[1].log, "raw-without-timestamp");
-    }
-
-    #[test]
-    fn batch_line_budget_caps_large_batches() {
-        assert_eq!(batch_line_budget(10_000, 4), BATCH_MAX_LINES);
-    }
-
-    #[test]
-    fn batch_line_budget_scales_by_attempt() {
-        let b0 = batch_line_budget(50, 0);
-        let b1 = batch_line_budget(50, 1);
-        let b2 = batch_line_budget(50, 2);
-        assert!(b1 >= b0);
-        assert!(b2 >= b1);
-        assert!(b2 <= BATCH_MAX_LINES);
-    }
-
-    #[test]
-    fn batch_line_budget_uses_minimum_floor_for_small_inputs() {
-        assert_eq!(batch_line_budget(1, 0), BATCH_MIN_LINES);
-    }
-
-    #[test]
-    fn batch_line_budget_caps_attempt_growth_after_min_limit() {
-        let b10 = batch_line_budget(2, 10);
-        let b99 = batch_line_budget(2, 99);
-        assert_eq!(b10, b99);
-        assert!(b99 <= BATCH_MAX_LINES);
-    }
-
-    #[test]
-    fn parse_latest_logs_lines_respects_budget() {
-        let output = r#"{"_SYSTEMD_UNIT":"a.service","MESSAGE":"a"}
-{"_SYSTEMD_UNIT":"b.service","MESSAGE":"b"}
-{"_SYSTEMD_UNIT":"c.service","MESSAGE":"c"}"#;
-        let wanted = HashSet::from([
-            "a.service".to_string(),
-            "b.service".to_string(),
-            "c.service".to_string(),
-        ]);
-        let logs = parse_latest_logs_lines(Scope::System, output.lines(), &wanted, 2);
-        assert_eq!(logs.len(), 2);
-        assert!(logs.contains_key("a.service"));
-        assert!(logs.contains_key("b.service"));
-        assert!(!logs.contains_key("c.service"));
-    }
-
-    #[test]
-    fn parse_latest_logs_uses_user_unit_field_in_user_scope() {
-        let output = r#"{"_SYSTEMD_USER_UNIT":"x.service","MESSAGE":"x msg"}
-{"_SYSTEMD_UNIT":"x.service","MESSAGE":"system msg"}"#;
-        let wanted = HashSet::from(["x.service".to_string()]);
-        let logs = parse_latest_logs_from_journal_json(Scope::User, output, &wanted);
-        assert_eq!(logs.get("x.service").map(String::as_str), Some("x msg"));
-    }
-
-    #[test]
-    fn parse_latest_logs_maps_manager_generated_system_unit_fields() {
-        let output = r#"{"UNIT":"x.service","MESSAGE":"unit field"}
-{"OBJECT_SYSTEMD_UNIT":"y.service","MESSAGE":"object field"}"#;
-        let wanted = HashSet::from(["x.service".to_string(), "y.service".to_string()]);
-        let logs = parse_latest_logs_from_journal_json(Scope::System, output, &wanted);
-        assert_eq!(
-            logs.get("x.service").map(String::as_str),
-            Some("unit field")
+    #[ignore = "requires SYSTEMD_JOURNAL_REMOTE pointing to systemd-journal-remote"]
+    fn follow_and_history_use_independent_cursors() {
+        use std::{
+            io::Write,
+            process::{Command, Stdio},
+        };
+        use systemd::journal::OpenDirectoryOptions;
+        let dir = std::env::temp_dir().join(format!("lsu-journal-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let append = |seq, fields: &str| {
+            let mut child = Command::new(std::env::var_os("SYSTEMD_JOURNAL_REMOTE").unwrap())
+                .arg("--output")
+                .arg(dir.join("test.journal"))
+                .arg("-")
+                .stdin(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut input = child.stdin.take().unwrap();
+            writeln!(input, "__REALTIME_TIMESTAMP=175000000000000{seq}").unwrap();
+            writeln!(input, "__MONOTONIC_TIMESTAMP=1111111{seq}").unwrap();
+            writeln!(input, "_BOOT_ID=11111111111111111111111111111111").unwrap();
+            writeln!(input, "{fields}\n").unwrap();
+            drop(input);
+            assert!(child.wait().unwrap().success());
+        };
+        let name = "demo.service";
+        append(1, "_SYSTEMD_UNIT=demo.service\nMESSAGE=first");
+        let open = || {
+            OpenDirectoryOptions::default()
+                .open_directory(dir.to_str().unwrap())
+                .unwrap()
+        };
+        let mut follower = Follower::from_tail(open(), Scope::System).unwrap();
+        let mut reader = Journal::open(Scope::System).unwrap();
+        reader.inner = open();
+        assert_eq!(reader.latest(name).unwrap().unwrap().message, "first");
+        append(
+            2,
+            "_SYSTEMD_CGROUP=/init.scope\nUNIT=demo.service\nMESSAGE=second",
         );
+        append(3, "_UID=1000\nUNIT=demo.service\nMESSAGE=untrusted");
+        let watched = HashSet::from([name.to_string()]);
+        assert!((0..10).any(|_| follower.changed(&watched).unwrap() == watched));
+        let history = reader.history(name, 3).unwrap();
         assert_eq!(
-            logs.get("y.service").map(String::as_str),
-            Some("object field")
+            history
+                .iter()
+                .map(|e| e.message.as_str())
+                .collect::<Vec<_>>(),
+            ["second", "first"]
         );
-    }
-
-    #[test]
-    fn parse_latest_logs_maps_manager_generated_user_unit_fields() {
-        let output = r#"{"UNIT":"x.service","MESSAGE":"unit field"}
-{"OBJECT_SYSTEMD_USER_UNIT":"y.service","MESSAGE":"object user field"}"#;
-        let wanted = HashSet::from(["x.service".to_string(), "y.service".to_string()]);
-        let logs = parse_latest_logs_from_journal_json(Scope::User, output, &wanted);
-        assert_eq!(
-            logs.get("x.service").map(String::as_str),
-            Some("unit field")
-        );
-        assert_eq!(
-            logs.get("y.service").map(String::as_str),
-            Some("object user field")
-        );
-    }
-
-    #[test]
-    fn parse_latest_logs_maps_coredump_and_user_unit_fields() {
-        let output = r#"{"COREDUMP_UNIT":"a.service","MESSAGE":"system coredump"}
-{"COREDUMP_USER_UNIT":"b.service","MESSAGE":"user coredump"}
-{"USER_UNIT":"c.service","MESSAGE":"user unit"}"#;
-        let wanted = HashSet::from([
-            "a.service".to_string(),
-            "b.service".to_string(),
-            "c.service".to_string(),
-        ]);
-        let system_logs = parse_latest_logs_from_journal_json(Scope::System, output, &wanted);
-        assert_eq!(
-            system_logs.get("a.service").map(String::as_str),
-            Some("system coredump")
-        );
-        assert_eq!(
-            system_logs.get("b.service").map(String::as_str),
-            Some("user coredump")
-        );
-        assert_eq!(
-            system_logs.get("c.service").map(String::as_str),
-            Some("user unit")
-        );
-
-        let user_logs = parse_latest_logs_from_journal_json(Scope::User, output, &wanted);
-        assert_eq!(
-            user_logs.get("a.service").map(String::as_str),
-            Some("system coredump")
-        );
-        assert_eq!(
-            user_logs.get("b.service").map(String::as_str),
-            Some("user coredump")
-        );
-        assert_eq!(
-            user_logs.get("c.service").map(String::as_str),
-            Some("user unit")
-        );
-    }
-
-    #[test]
-    fn latest_log_lines_batch_stub_stays_ok_for_non_empty_input() {
-        let logs = latest_log_lines_batch(
-            Scope::System,
-            &["a.service".to_string(), "b.service".to_string()],
-        )
-        .expect("stub should not fail");
-        assert_eq!(logs.len(), 2);
-    }
-
-    #[test]
-    fn fallback_error_path_is_non_fatal_in_runtime_contract() {
-        // This documents the intended behavior: per-unit fallback errors must not abort the batch.
-        // In test builds fallback stubs are always successful, so the function returns Ok.
-        let unit_names = ["broken.service".to_string()];
-        assert!(latest_log_lines_batch(Scope::System, &unit_names).is_ok());
-    }
-
-    #[test]
-    fn latest_log_lines_batch_stub_can_return_error_for_sentinel_unit() {
-        let err = latest_log_lines_batch(Scope::System, &["journal-error.service".to_string()])
-            .expect_err("sentinel should fail");
-        assert!(err.to_string().contains("journal test error"));
-    }
-
-    #[test]
-    fn fetch_unit_logs_stub_can_return_error_for_sentinel_unit() {
-        let err =
-            fetch_unit_logs(Scope::System, "error.service", 20).expect_err("sentinel should fail");
-        assert!(err.to_string().contains("detail journal test error"));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

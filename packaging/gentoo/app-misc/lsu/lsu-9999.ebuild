@@ -18,7 +18,9 @@ PROPERTIES="live"
 RDEPEND="
 	sys-apps/systemd
 "
+DEPEND="${RDEPEND}"
 BDEPEND="
+	virtual/pkgconfig
 	dev-vcs/git
 	|| ( dev-lang/rust dev-lang/rust-bin )
 "

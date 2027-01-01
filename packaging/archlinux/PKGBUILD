@@ -11,7 +11,7 @@ url="https://github.com/l5yth/lsu"
 license=('Apache')
 options=('!debug')
 depends=('systemd')
-makedepends=('cargo' 'git')
+makedepends=('cargo' 'git' 'pkgconf')
 source=("git+https://github.com/l5yth/lsu.git")
 sha256sums=('SKIP')
 

@@ -22,6 +22,8 @@ pub mod cli;
 pub mod command;
 pub mod journal;
 pub mod rows;
+/// Service operations backed by systemctl.
+pub mod services;
 pub mod systemd;
 pub mod types;
 

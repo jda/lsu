@@ -254,7 +254,7 @@ pub fn fetch_services(scope: Scope, show_all: bool) -> Result<Vec<SystemctlUnit>
                 description: "A".to_string(),
             },
             SystemctlUnit {
-                unit: "journal-error.service".to_string(),
+                unit: "inactive.service".to_string(),
                 load: "loaded".to_string(),
                 active: "inactive".to_string(),
                 sub: "dead".to_string(),

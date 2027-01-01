@@ -4,7 +4,7 @@
 # Standalone derivation for lsu.
 # Can be called directly from a flake or from nixpkgs:
 #   pkgs.callPackage ./packaging/nix/default.nix { }
-{ lib, rustPlatform }:
+{ lib, rustPlatform, pkg-config, systemd }:
 
 rustPlatform.buildRustPackage {
   pname = "lsu";
@@ -13,13 +13,14 @@ rustPlatform.buildRustPackage {
   src = lib.cleanSource ../..;
 
   cargoLock.lockFile = ../../Cargo.lock;
+  nativeBuildInputs = [ pkg-config ];
+  buildInputs = [ systemd ];
 
   meta = {
     description = "Terminal UI for systemd services and their journal";
     homepage    = "https://github.com/l5yth/lsu";
     license     = lib.licenses.asl20;
     maintainers = [ ];
-    # lsu shells out to systemctl/journalctl; systemd is Linux-only.
     platforms   = lib.platforms.linux;
     mainProgram = "lsu";
   };

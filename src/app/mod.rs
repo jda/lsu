@@ -19,7 +19,10 @@
 //! In test builds we expose a lightweight stub to keep unit-test coverage
 //! focused on deterministic logic modules rather than terminal runtime I/O.
 
+#[cfg(feature = "debug_tui")]
+mod debug;
 pub mod tui;
+mod workers;
 
 #[cfg(not(test))]
 pub use self::tui::run;

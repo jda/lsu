@@ -17,17 +17,13 @@
 //! Runtime TUI orchestration.
 //!
 //! Responsibilities are split across submodules:
-//! - `workers`: background loading for list/detail data
 //! - `render`: frame rendering for list/detail views
 //! - `input`: key translation into view-independent commands
 //! - `state`: pure status text helpers
 
-#[cfg(feature = "debug_tui")]
-mod debug;
 mod input;
 mod render;
 mod state;
-mod workers;
 
 #[cfg(not(test))]
 use anyhow::Context;
@@ -50,9 +46,12 @@ use std::{
 
 #[cfg(not(test))]
 use crate::{
+    app::workers::{
+        Previews, spawn_action_resolution_worker, spawn_detail_worker, spawn_refresh_worker,
+    },
     cli::{parse_args, usage, version_text},
-    rows::preserve_selection,
-    systemd::run_unit_action,
+    rows::{preserve_selection, seed_logs_from_previous},
+    services::run_unit_action,
     types::{
         ActionResolutionRequest, ConfirmationState, DetailState, LoadPhase, UnitAction, UnitRow,
         ViewMode, WorkerMsg,
@@ -67,7 +66,6 @@ use self::{
         MODE_LABEL, action_authenticating_status_text, action_resolution_status_text,
         list_status_text, loading_units_status_text, stale_status_text,
     },
-    workers::{spawn_action_resolution_worker, spawn_detail_worker, spawn_refresh_worker},
 };
 
 #[cfg(not(test))]
@@ -180,7 +178,7 @@ fn run_confirmed_action(
     suspend_terminal(terminal)?;
     #[cfg(feature = "debug_tui")]
     let result = if debug_tui {
-        self::debug::run_debug_unit_action(unit, action)
+        super::debug::run_debug_unit_action(unit, action)
     } else {
         run_unit_action(scope, unit, action)
     };
@@ -373,6 +371,8 @@ pub fn run() -> Result<()> {
     let mut refresh_requested = true;
     let mut phase = LoadPhase::Idle;
     let mut worker_rx: Option<Receiver<WorkerMsg>> = None;
+    let mut previews: Option<Previews> = None;
+    let mut offset = 0;
     let mut detail_worker_rx: Option<Receiver<WorkerMsg>> = None;
     let mut action_resolution_worker_rx: Option<Receiver<WorkerMsg>> = None;
     let mut queued_action_refresh_deadline: Option<Instant> = None;
@@ -400,27 +400,6 @@ pub fn run() -> Result<()> {
                 Instant::now(),
             );
 
-            terminal.draw(|f| {
-                draw_frame(
-                    f,
-                    view_mode,
-                    MODE_LABEL,
-                    &rows,
-                    selected_idx,
-                    &mut list_table_state,
-                    &detail,
-                    phase,
-                    loaded_once,
-                    last_load_error,
-                    last_load_error_message.as_deref(),
-                    refresh_requested,
-                    &status_line,
-                    status_line_overrides_stale,
-                    confirmation.as_ref(),
-                    &config,
-                );
-            })?;
-
             if refresh_requested && matches!(phase, LoadPhase::Idle) && worker_rx.is_none() {
                 phase = LoadPhase::FetchingUnits;
                 set_list_status_line(
@@ -433,14 +412,20 @@ pub fn run() -> Result<()> {
                 );
                 queued_action_refresh_deadline = None;
                 refresh_requested = false;
-                worker_rx = Some(spawn_refresh_worker(config.clone(), rows.clone()));
+                worker_rx = Some(spawn_refresh_worker(config.clone()));
             }
 
             if let Some(rx) = worker_rx.as_ref() {
                 let mut clear_worker = false;
                 loop {
                     match rx.try_recv() {
-                        Ok(WorkerMsg::UnitsLoaded(new_rows)) => {
+                        Ok(WorkerMsg::UnitsLoaded(mut new_rows)) => {
+                            seed_logs_from_previous(&mut new_rows, &rows);
+                            if !config.debug_tui && (!new_rows.is_empty() || previews.is_some()) {
+                                previews
+                                    .get_or_insert_with(|| Previews::spawn(config.scope))
+                                    .watch(&new_rows, offset);
+                            }
                             loaded_once = true;
                             last_load_error = false;
                             last_load_error_message = None;
@@ -452,13 +437,13 @@ pub fn run() -> Result<()> {
                                 .map(|(idx, row)| (row.unit.clone(), idx))
                                 .collect();
                             preserve_selection(previous_selected, &rows, &mut selected_idx);
-                            if rows.is_empty() {
+                            if rows.is_empty() || !config.debug_tui {
                                 set_list_status_line(
                                     &mut list_status_line,
                                     &mut list_status_line_overrides_stale,
                                     &mut status_line,
                                     &mut status_line_overrides_stale,
-                                    list_status_text(0, None),
+                                    list_status_text(rows.len(), None),
                                     false,
                                 );
                                 phase = LoadPhase::Idle;
@@ -539,6 +524,28 @@ pub fn run() -> Result<()> {
                 }
             }
 
+            if let Some(worker) = &previews {
+                if offset != list_table_state.offset() {
+                    offset = list_table_state.offset();
+                    worker.scroll(offset);
+                }
+                for update in worker.updates.try_iter().take(128) {
+                    match update {
+                        Ok((unit, log)) => {
+                            if let Some(&idx) = row_index_by_unit.get(&unit) {
+                                rows[idx].last_log = log;
+                            }
+                        }
+                        Err(error) => {
+                            last_load_error = true;
+                            last_load_error_message = Some(format!("journal: {error}"));
+                            previews = None;
+                            break;
+                        }
+                    }
+                }
+            }
+
             if let Some(rx) = detail_worker_rx.as_ref() {
                 let mut clear_detail_worker = false;
                 loop {
@@ -609,6 +616,27 @@ pub fn run() -> Result<()> {
                     action_resolution_worker_rx = None;
                 }
             }
+
+            terminal.draw(|f| {
+                draw_frame(
+                    f,
+                    view_mode,
+                    MODE_LABEL,
+                    &rows,
+                    selected_idx,
+                    &mut list_table_state,
+                    &detail,
+                    phase,
+                    loaded_once,
+                    last_load_error,
+                    last_load_error_message.as_deref(),
+                    refresh_requested,
+                    &status_line,
+                    status_line_overrides_stale,
+                    confirmation.as_ref(),
+                    &config,
+                );
+            })?;
 
             if event::poll(Duration::from_millis(50))?
                 && let Event::Key(k) = event::read()?

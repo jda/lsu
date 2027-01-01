@@ -7,6 +7,7 @@ pkgbase = lsu-git
 	license = Apache
 	makedepends = cargo
 	makedepends = git
+	makedepends = pkgconf
 	depends = systemd
 	options = !debug
 	source = git+https://github.com/l5yth/lsu.git
