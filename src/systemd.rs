@@ -14,19 +14,20 @@
    limitations under the License.
 */
 
-//! `systemctl` integration and service filtering logic.
+//! Service filtering and action selection.
 
 #[cfg(not(test))]
-use anyhow::{Context, bail};
+pub use crate::bus::{
+    fetch_services, fetch_unit_files, select_enable_disable_action, select_start_stop_action,
+};
+#[cfg(not(test))]
+use crate::command::{cmd_wait, resolve_trusted_binary};
+#[cfg(not(test))]
+use anyhow::Context;
 use anyhow::{Result, anyhow};
+use std::collections::HashSet;
 #[cfg(not(test))]
 use std::process::{Command, Stdio};
-
-#[cfg(not(test))]
-use crate::command::{
-    CommandExecError, cmd_stdout, cmd_wait, command_timeout, resolve_trusted_binary,
-};
-use std::collections::HashSet;
 
 #[cfg(test)]
 use crate::types::SortMode;
@@ -34,6 +35,33 @@ use crate::{
     cli::Config,
     types::{Scope, SystemctlUnit, UnitAction, UnitFileEntry},
 };
+
+fn unit_action_args(scope: Scope, unit: &str, action: UnitAction) -> Vec<String> {
+    let mut args = vec![action.as_systemctl_arg().to_string()];
+    if action.uses_runtime_flag() {
+        args.push("--runtime".to_string());
+    }
+    args.extend([
+        "--no-block".to_string(),
+        scope.as_systemd_arg().to_string(),
+        unit.to_string(),
+    ]);
+    args
+}
+
+/// Queue one non-blocking start/stop/enable/disable action for a unit.
+#[cfg(not(test))]
+pub fn run_unit_action(scope: Scope, unit: &str, action: UnitAction) -> Result<()> {
+    let systemctl = resolve_trusted_binary("systemctl")?;
+    let mut cmd = Command::new(systemctl);
+    for arg in unit_action_args(scope, unit, action) {
+        cmd.arg(arg);
+    }
+    cmd.stdin(Stdio::inherit());
+    cmd_wait(&mut cmd)
+        .with_context(|| format!("systemctl {} failed", action.as_systemctl_arg()))?;
+    Ok(())
+}
 
 /// Match one state value against a filter value (`all` means wildcard).
 pub fn filter_matches(value: &str, wanted: &str) -> bool {
@@ -87,155 +115,6 @@ pub fn action_for_unit_file_state(unit_file_state: &str) -> Result<UnitAction> {
             "unit file state '{other}' does not support enable/disable"
         )),
     }
-}
-
-fn parse_start_stop_properties(output: &str) -> Result<(String, String)> {
-    let mut active_state = None;
-    let mut load_state = None;
-
-    for line in output.lines() {
-        let Some((key, value)) = line.split_once('=') else {
-            continue;
-        };
-        match key {
-            "ActiveState" => active_state = Some(value.trim().to_string()),
-            "LoadState" => load_state = Some(value.trim().to_string()),
-            _ => {}
-        }
-    }
-
-    let active_state =
-        active_state.ok_or_else(|| anyhow!("systemctl show output missing ActiveState"))?;
-    let load_state =
-        load_state.ok_or_else(|| anyhow!("systemctl show output missing LoadState"))?;
-    Ok((active_state, load_state))
-}
-
-#[cfg(not(test))]
-fn fetch_unit_property(scope: Scope, unit: &str, property: &str) -> Result<String> {
-    let systemctl = resolve_trusted_binary("systemctl")?;
-    let mut cmd = Command::new(systemctl);
-    cmd.arg("show")
-        .arg(scope.as_systemd_arg())
-        .arg("--property")
-        .arg(property)
-        .arg("--value")
-        .arg(unit);
-    let output =
-        cmd_stdout(&mut cmd).with_context(|| format!("systemctl show {property} failed"))?;
-    Ok(output.trim().to_string())
-}
-
-#[cfg(not(test))]
-fn fetch_start_stop_states(scope: Scope, unit: &str) -> Result<(String, String)> {
-    let systemctl = resolve_trusted_binary("systemctl")?;
-    let mut cmd = Command::new(systemctl);
-    cmd.arg("show")
-        .arg(scope.as_systemd_arg())
-        .arg("--property=ActiveState,LoadState")
-        .arg(unit);
-    let output = cmd_stdout(&mut cmd).context("systemctl show ActiveState,LoadState failed")?;
-    parse_start_stop_properties(&output)
-}
-
-/// Determine whether a start or stop action should be offered for a unit.
-#[cfg(not(test))]
-pub fn select_start_stop_action(scope: Scope, unit: &str) -> Result<UnitAction> {
-    let (active_state, load_state) = fetch_start_stop_states(scope, unit)?;
-    action_for_start_stop_states(&active_state, &load_state)
-}
-
-/// Determine whether an enable or disable action should be offered for a unit.
-#[cfg(not(test))]
-pub fn select_enable_disable_action(scope: Scope, unit: &str) -> Result<UnitAction> {
-    let unit_file_state = fetch_unit_property(scope, unit, "UnitFileState")?;
-    action_for_unit_file_state(&unit_file_state)
-}
-
-fn unit_action_args(scope: Scope, unit: &str, action: UnitAction) -> Vec<String> {
-    let mut args = vec![action.as_systemctl_arg().to_string()];
-    if action.uses_runtime_flag() {
-        args.push("--runtime".to_string());
-    }
-    args.extend([
-        "--no-block".to_string(),
-        scope.as_systemd_arg().to_string(),
-        unit.to_string(),
-    ]);
-    args
-}
-
-/// Queue one non-blocking start/stop/enable/disable action for a unit.
-#[cfg(not(test))]
-pub fn run_unit_action(scope: Scope, unit: &str, action: UnitAction) -> Result<()> {
-    let systemctl = resolve_trusted_binary("systemctl")?;
-    let mut cmd = Command::new(systemctl);
-    for arg in unit_action_args(scope, unit, action) {
-        cmd.arg(arg);
-    }
-    cmd.stdin(Stdio::inherit());
-    cmd_wait(&mut cmd)
-        .with_context(|| format!("systemctl {} failed", action.as_systemctl_arg()))?;
-    Ok(())
-}
-
-/// Query service units via `systemctl` JSON output.
-#[cfg(not(test))]
-pub fn fetch_services(scope: Scope, show_all: bool) -> Result<Vec<SystemctlUnit>> {
-    let systemctl = resolve_trusted_binary("systemctl")?;
-    let mut cmd = Command::new(systemctl);
-    cmd.arg("list-units")
-        .arg(scope.as_systemd_arg())
-        .arg("--no-pager")
-        .arg("--plain")
-        .arg("--type=service")
-        .arg("--output=json");
-
-    if show_all {
-        cmd.arg("--all");
-    } else {
-        cmd.arg("--state=running");
-    }
-
-    let s = match cmd_stdout(&mut cmd) {
-        Ok(s) => s,
-        Err(CommandExecError::Timeout { .. }) => {
-            bail!(
-                "systemctl list-units timed out after {}s",
-                command_timeout().as_secs()
-            )
-        }
-        Err(e) => return Err(e).context("systemctl list-units failed"),
-    };
-    let units: Vec<SystemctlUnit> =
-        serde_json::from_str(&s).context("failed to parse systemctl JSON")?;
-    Ok(units)
-}
-
-/// Query unit files via `systemctl list-unit-files --type=service --output=json`.
-#[cfg(not(test))]
-pub fn fetch_unit_files(scope: Scope) -> Result<Vec<UnitFileEntry>> {
-    let systemctl = resolve_trusted_binary("systemctl")?;
-    let mut cmd = Command::new(systemctl);
-    cmd.arg("list-unit-files")
-        .arg(scope.as_systemd_arg())
-        .arg("--no-pager")
-        .arg("--type=service")
-        .arg("--output=json");
-
-    let s = match cmd_stdout(&mut cmd) {
-        Ok(s) => s,
-        Err(CommandExecError::Timeout { .. }) => {
-            bail!(
-                "systemctl list-unit-files timed out after {}s",
-                command_timeout().as_secs()
-            )
-        }
-        Err(e) => return Err(e).context("systemctl list-unit-files failed"),
-    };
-    let entries: Vec<UnitFileEntry> =
-        serde_json::from_str(&s).context("failed to parse systemctl list-unit-files JSON")?;
-    Ok(entries)
 }
 
 #[cfg(test)]
@@ -457,22 +336,6 @@ mod tests {
                 .expect("refreshing units should use stop workflow"),
             UnitAction::Stop
         );
-    }
-
-    #[test]
-    fn parse_start_stop_properties_extracts_matching_snapshot_values() {
-        let output = "LoadState=loaded\nActiveState=refreshing\nSubState=reload\n";
-        assert_eq!(
-            parse_start_stop_properties(output).expect("properties should parse"),
-            ("refreshing".to_string(), "loaded".to_string())
-        );
-    }
-
-    #[test]
-    fn parse_start_stop_properties_rejects_missing_fields() {
-        let err =
-            parse_start_stop_properties("ActiveState=active\n").expect_err("load state is missing");
-        assert_eq!(err.to_string(), "systemctl show output missing LoadState");
     }
 
     #[test]

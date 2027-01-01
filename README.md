@@ -20,11 +20,14 @@
 ## Dependencies
 
 - any GNU/Linux system with `systemd` obviously
-- `systemctl` and `libsystemd` at runtime
+- D-Bus and `libsystemd` at runtime
+- `systemctl` for service actions
 - `pkg-config` and the libsystemd development files for source builds (e.g. `libsystemd-dev` on Debian)
 - Some current Rust stable toolchain (Rust 2024 edition, Cargo)
 
-Service state and actions use `systemctl`. Log previews follow the local journal through
+Service discovery and state queries use D-Bus.
+
+Log previews follow the local journal through
 `libsystemd`. Refreshing the service list keeps cached previews. Opening a service
 reads up to 300 messages with a separate journal cursor.
 
@@ -122,6 +125,7 @@ In-app keys:
 ```bash
 cargo check
 cargo test --all --all-features --verbose
+dbus-run-session -- cargo test --lib bus::tests::private_manager -- --ignored --exact
 cargo fmt --all
-cargo clippy --all-targets --all-features -D warnings
+cargo clippy --all-targets --all-features -- -D warnings
 ```

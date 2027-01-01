@@ -18,11 +18,12 @@
 #![deny(missing_docs)]
 
 pub mod app;
+mod bus;
 pub mod cli;
 pub mod command;
 pub mod journal;
 pub mod rows;
-/// Service operations backed by systemctl.
+/// Service operations backed by the systemd manager.
 pub mod services;
 pub mod systemd;
 pub mod types;

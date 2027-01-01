@@ -59,7 +59,7 @@ pub fn sub_rank(sub: &str) -> u8 {
     }
 }
 
-/// Build render rows from raw systemctl units.
+/// Build render rows from manager unit records.
 pub fn build_rows(units: Vec<SystemctlUnit>) -> Vec<UnitRow> {
     units
         .into_iter()

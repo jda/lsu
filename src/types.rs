@@ -47,7 +47,7 @@ impl Scope {
     }
 }
 
-/// JSON row returned by `systemctl list-units --output=json`.
+/// Service state from the manager.
 #[derive(Debug, Clone, Deserialize)]
 pub struct SystemctlUnit {
     /// Unit name, e.g. `sshd.service`.
@@ -62,14 +62,14 @@ pub struct SystemctlUnit {
     pub description: String,
 }
 
-/// JSON row returned by `systemctl list-unit-files --output=json`.
+/// Installed unit file reported by the manager.
 #[derive(Debug, Clone, Deserialize)]
 pub struct UnitFileEntry {
     /// Unit file name, e.g. `foo.service`.
     pub unit_file: String,
     /// Unit file state (enabled, disabled, static, masked, etc.).
     pub state: String,
-    /// Unit file preset (enabled or disabled), `None` for static/alias units.
+    /// Optional preset. The D-Bus unit file list omits this field.
     #[serde(default)]
     pub preset: Option<String>,
 }
