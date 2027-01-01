@@ -114,6 +114,12 @@ struct Actions {
 }
 
 impl Actions {
+    fn dismiss_visible_notice(&mut self, view: crate::types::ViewMode) {
+        if matches!(view, crate::types::ViewMode::List) {
+            self.notice = None;
+        }
+    }
+
     fn submitted(
         &mut self,
         result: Result<Option<String>>,
@@ -607,7 +613,7 @@ pub fn run() -> Result<()> {
                 && let Event::Key(k) = event::read()?
                 && k.kind == KeyEventKind::Press
             {
-                actions.notice = None;
+                actions.dismiss_visible_notice(view_mode);
                 if let Some(cmd) = confirmation
                     .as_ref()
                     .and_then(|pending| map_confirmation_key(pending.kind, k.code))
@@ -1403,7 +1409,9 @@ mod tests {
                 .unwrap()
                 .contains("queued restart")
         );
+        actions.dismiss_visible_notice(ViewMode::List); // Open logs.
         actions.finished("/job/1", "failed", 3);
+        actions.dismiss_visible_notice(ViewMode::Detail); // Return to the list.
         assert!(
             actions
                 .notice
@@ -1411,6 +1419,8 @@ mod tests {
                 .unwrap()
                 .contains("failed to restart demo.service: failed")
         );
+        actions.dismiss_visible_notice(ViewMode::List);
+        assert!(actions.notice.is_none());
         assert!(actions.jobs.is_empty());
     }
 
